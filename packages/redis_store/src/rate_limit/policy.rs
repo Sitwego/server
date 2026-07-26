@@ -108,4 +108,25 @@ impl Policy {
             cost: 1,
         }
     }
+
+    /// Promotion code validation. Tighter than [`Self::expensive`] because the
+    /// endpoint answers "is this a real code" and would otherwise let someone
+    /// enumerate the campaign code space: 10 attempts per 5 minutes, per user
+    /// AND per IP, so neither one account nor one host can grind through it.
+    ///
+    /// A genuine rider types a code once, maybe twice after a typo, so this
+    /// ceiling is far above real use. Fail-CLOSED: during a Redis outage,
+    /// refusing to validate a discount code is a minor inconvenience, whereas
+    /// leaving the enumeration oracle wide open is the thing the limit exists
+    /// to prevent.
+    pub fn promo_validation() -> Self {
+        Self {
+            algo: Algo::SlidingWindowLog,
+            scope: KeyScope::UserAndIp,
+            capacity: 10,
+            window: Duration::from_secs(300),
+            fail_mode: FailMode::Closed,
+            cost: 1,
+        }
+    }
 }

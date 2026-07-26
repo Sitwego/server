@@ -8,6 +8,7 @@ pub mod driver;
 pub mod nearby_drivers;
 pub mod preferences;
 pub mod profile;
+pub mod promotions;
 pub mod provider;
 pub mod rating;
 pub mod referral;
@@ -61,6 +62,13 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         axum_mw::from_fn_with_state(rl_expensive.clone(), rate_limit);
     let high_freq_layer =
         axum_mw::from_fn_with_state(rl_high_freq.clone(), rate_limit);
+    // Promotion code validation gets its own tight limiter — see
+    // Policy::promo_validation for why it is stricter than `expensive`.
+    let promo_layer = axum_mw::from_fn_with_state(
+        RateLimitState::new(ctx.clone(), Policy::promo_validation())
+            .with_trusted_proxies(ctx.config.parsed_trusted_proxies()),
+        rate_limit,
+    );
 
     Router::new()
         .route(
@@ -284,6 +292,12 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/api/rides/{ride_id}/fare/components/{key}",
             get(ride_fare::get_fare_component).layer(user_layer.clone()),
+        )
+        // Rider promotions. Validation is advisory only — the discount is
+        // actually reserved by /send-ride-request.
+        .route(
+            "/api/promotions/validate",
+            post(promotions::validate_promotion).layer(promo_layer),
         )
         // Driver referral programme + the wallet cash rewards land in.
         .route(

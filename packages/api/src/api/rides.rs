@@ -53,16 +53,26 @@ use crate::{
         DispatchEvent, DriverResponse, RideSearchResult, find_nearest_driver,
         transform_ride_request_location_data,
     },
+    promotions::{
+        eligibility::RideContext,
+        rules::{RejectionReason, normalize_code},
+    },
     queries::{
         customer::get_customer_profile::GetRiderProfile,
         driver_stats::DriverStatsQueries,
         drivers::DriverQueries,
         get_fair_estimates::{FareEstimate, GetFairEstimates},
+        promotions::{
+            PromotionQueries, ReservationOutcome, ReservationRequest,
+        },
         ride::RideQueries,
         ride_fare::RideFareQueries,
     },
     request::RidesApiClient,
-    schemas::{location, ride_request::RideRequestStatus},
+    schemas::{
+        location, promotion_redemptions::ReleaseReason,
+        promotions::PromotionChannel, ride_request::RideRequestStatus,
+    },
     simd_json::parse_from_string,
     tracking::route_change::Polyline,
     types::*,
@@ -600,11 +610,29 @@ pub struct SendRideRequestData {
     duration: i32,
     vehicle_type: Option<Vec<VehicleCategory>>,
     radius: Radius,
+    /// Optional promotion code. The discount is reserved as part of THIS
+    /// request rather than through a separate "apply discount" call, so the
+    /// booking and the reservation cannot diverge. Older clients omit it.
+    #[serde(default)]
+    promotion_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RideRequsetResponse {
     pub resp: Option<(String, String)>,
+    /// Present only when a promotion was reserved for this booking. The
+    /// rider app renders the discounted fare from this; absent means the
+    /// ride is at full price, whether or not a code was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<AppliedPromotion>,
+}
+
+/// What the rider app needs to show a discount on the booking screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppliedPromotion {
+    pub promotion_id: String,
+    pub discount_amount: i64,
+    pub discounted_fare: i64,
 }
 pub async fn send_ride_request(
     Extension(client_id): Extension<String>,
@@ -675,6 +703,19 @@ pub async fn send_ride_request(
         .await
         .map_err(|er| AppError::InternalError(er.to_string()))?;
 
+    // Reserve the discount here — after the request is registered (so the id
+    // is ours) and before dispatch is enqueued. A promotion that cannot be
+    // reserved must never silently downgrade the ride to full price without
+    // the rider knowing, so the response says whether one was applied.
+    let promotion = reserve_booking_promotion(
+        &ctx,
+        &client_id,
+        &q.q,
+        data.promotion_code.as_deref(),
+        &request,
+    )
+    .await;
+
     // Create a dispatch Job
     let dispatch_job = ride_request::DispatchJob {
         request_id: ride_req_id,
@@ -685,18 +726,150 @@ pub async fn send_ride_request(
     };
 
     // Enqueue the dispatch job for processing
-    ctx.dispatcher_queue.enqueue_dispatch(dispatch_job).await.map_err(
-        |err| {
-            AppError::InternalError(format!(
-                "Failed to enqueue dispatch job: {:?}",
-                err
-            ))
-        },
-    )?;
+    if let Err(err) = ctx.dispatcher_queue.enqueue_dispatch(dispatch_job).await
+    {
+        // The booking never started, so the hold this request took must not
+        // outlive it. The reaper would eventually free it anyway, but leaving
+        // budget stranded for the TTL on an error path is avoidable.
+        if promotion.is_some()
+            && let Err(release_err) = ctx
+                .db
+                .release_redemption(&q.q, ReleaseReason::NoDriverFound)
+                .await
+        {
+            tracing::error!(
+                tag = "send_ride_request",
+                ride_req_id = %q.q,
+                error = ?release_err,
+                "Failed to release promotion after dispatch enqueue failed"
+            );
+        }
+        return Err(AppError::InternalError(format!(
+            "Failed to enqueue dispatch job: {:?}",
+            err
+        )));
+    }
 
     Ok(Json(RideRequsetResponse {
+        promotion,
         resp: Some((q.q, " ".to_string())),
     }))
+}
+
+/// Reserves a discount for a booking, if the rider supplied a code and the
+/// subsystem is enabled.
+///
+/// Returns `None` — meaning "this ride is at full price" — for every failure
+/// mode: no code, feature off, unknown code, ineligible, caps reached, or a
+/// database fault. That is deliberate. A promotion is a marketing nicety; a
+/// booking is the product. Refusing to dispatch a ride because a discount
+/// could not be applied would trade a real ride for a discount, which is the
+/// wrong way round. The rejection is logged with its reason, and the response
+/// tells the app no promotion was applied so it can show the true fare.
+async fn reserve_booking_promotion(
+    ctx: &Arc<APIContext>,
+    rider_id: &str,
+    ride_id: &str,
+    code: Option<&str>,
+    request: &RequestDriver,
+) -> Option<AppliedPromotion> {
+    if !ctx.config.promotions_enabled {
+        return None;
+    }
+
+    let code = normalize_code(code?);
+    if code.is_empty() {
+        return None;
+    }
+
+    let promotion = match ctx.db.find_promotion_by_code(&code).await {
+        Ok(Some(promotion)) => promotion,
+        Ok(None) => {
+            tracing::info!(
+                tag = "promotion_rejected",
+                rider_id = %rider_id,
+                ride_id = %ride_id,
+                code = %code,
+                reason = RejectionReason::InvalidCode.as_str(),
+                "Unknown promotion code at booking"
+            );
+            return None;
+        }
+        Err(err) => {
+            tracing::error!(
+                tag = "promotion_rejected",
+                rider_id = %rider_id,
+                ride_id = %ride_id,
+                error = ?err,
+                "Failed to look up promotion; booking continues at full price"
+            );
+            return None;
+        }
+    };
+
+    // The category the rider actually booked. `vehicle_type` carries the
+    // requested set; the first entry is what the fare was quoted against.
+    let ride_type = request
+        .vehicle_type
+        .as_ref()
+        .and_then(|v| v.first())
+        .map(|vc| vc.to_string())
+        .unwrap_or_default();
+
+    let reservation_request = ReservationRequest {
+        promotion_id: promotion.id.clone(),
+        rider_id: rider_id.to_string(),
+        ride_id: ride_id.to_string(),
+        ride: RideContext {
+            ride_type,
+            estimated_fare: i64::from(request.fare),
+            channel: PromotionChannel::SitwegoApp,
+            // Recomputed against PostGIS inside the reservation transaction.
+            geo_ok: true,
+        },
+        pickup: (request.from.geo_point.lat.0, request.from.geo_point.lon.0),
+        phone_hash: None,
+        device_id: None,
+    };
+
+    match ctx.db.reserve_promotion(reservation_request).await {
+        Ok(ReservationOutcome::Reserved(reservation)) => {
+            tracing::info!(
+                tag = "promotion_reserved",
+                rider_id = %rider_id,
+                ride_id = %ride_id,
+                promotion_id = %reservation.promotion_id,
+                discount = reservation.discount,
+                "Promotion reserved for booking"
+            );
+            Some(AppliedPromotion {
+                promotion_id: reservation.promotion_id,
+                discount_amount: reservation.discount,
+                discounted_fare: reservation.discounted_fare,
+            })
+        }
+        Ok(ReservationOutcome::Rejected(reason)) => {
+            tracing::info!(
+                tag = "promotion_rejected",
+                rider_id = %rider_id,
+                ride_id = %ride_id,
+                code = %code,
+                reason = reason.as_str(),
+                "Promotion refused at booking"
+            );
+            None
+        }
+        Err(err) => {
+            tracing::error!(
+                tag = "promotion_rejected",
+                rider_id = %rider_id,
+                ride_id = %ride_id,
+                error = ?err,
+                "Failed to reserve promotion; booking continues at full price"
+            );
+            None
+        }
+    }
 }
 
 pub async fn rider_cancel_ride_request(
@@ -710,6 +883,25 @@ pub async fn rider_cancel_ride_request(
         ride_id = %ride_id.0,
         "Rider is cancelling dispatch request"
     );
+
+    // The rider abandoned the search before any driver accepted, so nothing
+    // downstream will ever settle this booking's discount. Release it here
+    // rather than making the campaign wait out the reaper's TTL. Idempotent,
+    // so a retried cancel cannot double-refund.
+    if ctx.config.promotions_enabled
+        && let Err(err) = ctx
+            .db
+            .release_redemption(&ride_id.0, ReleaseReason::RideCancelledRider)
+            .await
+    {
+        tracing::error!(
+            tag = "rider_cancel_ride_request",
+            ride_id = %ride_id.0,
+            error = ?err,
+            "Failed to release promotion on rider cancel; reaper will retry"
+        );
+    }
+
     match ctx
         .dispatch_api_manager
         .send_driver_response(&ride_id.0, DispatchEvent::CancelRequest)
@@ -1204,6 +1396,29 @@ pub async fn cancel_ride(
 
     // From here the cancellation is durable — the remaining steps are
     // best-effort and must not fail the request.
+
+    // Return any reserved discount to its campaign. Attributing the release to
+    // the side that cancelled keeps the campaign report honest about why
+    // budget came back. A cancellation FEE, if one is charged, is unaffected:
+    // discounts never apply to it.
+    if ctx.config.promotions_enabled {
+        let release_reason = match by.account_type {
+            AccountType::Driver => ReleaseReason::RideCancelledDriver,
+            AccountType::Customer => ReleaseReason::RideCancelledRider,
+            AccountType::Admin => ReleaseReason::AdminReversal,
+        };
+        if let Err(err) =
+            ctx.db.release_redemption(&ride_id.0, release_reason).await
+        {
+            tracing::error!(
+                tag = "cancel_ride",
+                ride_id = %ride_id.0,
+                error = ?err,
+                "Failed to release promotion on cancel; reaper will retry"
+            );
+        }
+    }
+
     if by.account_type == AccountType::Driver
         && let Err(err) = ctx
             .db

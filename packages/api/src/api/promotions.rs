@@ -1,0 +1,146 @@
+//! Rider-facing promotion endpoints.
+//!
+//! `validate` exists purely so the rider app can show "code applied, you save
+//! KES 50" before the ride is booked. It deliberately hands back nothing the
+//! booking endpoint trusts — no token, no reservation. Booking re-evaluates
+//! everything under the campaign's row lock, so a campaign paused in between
+//! is refused even though validation said yes moments earlier (D9).
+
+use std::sync::Arc;
+
+use axum::{Extension, Json};
+use redis_store::r_types::AppError;
+use serde::{Deserialize, Serialize};
+use tracing::info;
+
+use crate::APIContext;
+use crate::api_responses::responces::Response;
+use crate::promotions::eligibility::RideContext;
+use crate::promotions::rules::{RejectionReason, normalize_code};
+use crate::queries::promotions::PromotionQueries;
+use crate::schemas::promotions::PromotionChannel;
+use crate::types::VehicleCategory;
+
+#[derive(Debug, Deserialize)]
+pub struct ValidatePromotionBody {
+    pub code: String,
+    pub ride_type: VehicleCategory,
+    /// The fare the rider is currently being quoted, in whole KES.
+    pub estimated_fare: i64,
+    pub pickup_lat: f64,
+    pub pickup_lng: f64,
+}
+
+/// A successful quote. `discount_amount` is advisory: the amount finally
+/// applied is recomputed against the actual fare at completion, which may
+/// differ if the trip picks up a detour or waiting time.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ValidatePromotionResponse {
+    pub valid: bool,
+    pub promotion_id: Option<String>,
+    pub description: Option<String>,
+    pub discount_amount: Option<i64>,
+    pub discounted_fare: Option<i64>,
+    pub expires_at: Option<String>,
+    /// Machine-readable rejection code; `None` when `valid` is true.
+    pub reason: Option<RejectionReason>,
+}
+
+impl ValidatePromotionResponse {
+    fn rejected(reason: RejectionReason) -> Self {
+        Self {
+            valid: false,
+            promotion_id: None,
+            description: None,
+            discount_amount: None,
+            discounted_fare: None,
+            expires_at: None,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// `POST /api/promotions/validate` — side-effect free.
+///
+/// Rate-limited at the route (see `api::handlers`): without that this is an
+/// oracle for enumerating the campaign code space.
+pub async fn validate_promotion(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(rider_id): Extension<String>,
+    Json(body): Json<ValidatePromotionBody>,
+) -> Result<Response<ValidatePromotionResponse>, AppError> {
+    if !ctx.config.promotions_enabled {
+        return Ok(Response::OK(ValidatePromotionResponse::rejected(
+            RejectionReason::InvalidCode,
+        )));
+    }
+
+    let code = normalize_code(&body.code);
+    if code.is_empty() {
+        return Ok(Response::OK(ValidatePromotionResponse::rejected(
+            RejectionReason::InvalidCode,
+        )));
+    }
+
+    let Some(promotion) = ctx.db.find_promotion_by_code(&code).await? else {
+        log_rejection(&rider_id, &code, RejectionReason::InvalidCode);
+        return Ok(Response::OK(ValidatePromotionResponse::rejected(
+            RejectionReason::InvalidCode,
+        )));
+    };
+
+    let ride = RideContext {
+        ride_type: body.ride_type.to_string(),
+        estimated_fare: body.estimated_fare,
+        // Rider-app bookings only; a Beckn order never reaches this endpoint.
+        channel: PromotionChannel::SitwegoApp,
+        // Replaced by the real PostGIS answer inside validate_promotion.
+        geo_ok: true,
+    };
+
+    let outcome = ctx
+        .db
+        .validate_promotion(
+            &promotion,
+            &rider_id,
+            &ride,
+            (body.pickup_lat, body.pickup_lng),
+        )
+        .await?;
+
+    match outcome {
+        Ok(discount) => Ok(Response::OK(ValidatePromotionResponse {
+            valid: true,
+            promotion_id: Some(promotion.id),
+            description: promotion.description,
+            discount_amount: Some(discount),
+            discounted_fare: Some(body.estimated_fare - discount),
+            expires_at: Some(promotion.valid_until.to_rfc3339()),
+            reason: None,
+        })),
+        Err(reason) => {
+            log_rejection(&rider_id, &code, reason);
+            // Reasons that would confirm a guessed code names a real campaign
+            // are collapsed into INVALID_CODE; eligibility reasons are useful
+            // feedback and are passed through.
+            let surfaced = if reason.is_code_existence_leak() {
+                RejectionReason::InvalidCode
+            } else {
+                reason
+            };
+            Ok(Response::OK(ValidatePromotionResponse::rejected(surfaced)))
+        }
+    }
+}
+
+/// Every rejection is logged with its reason so "why are redemptions low" is
+/// answerable from data rather than guesswork.
+fn log_rejection(rider_id: &str, code: &str, reason: RejectionReason) {
+    info!(
+        tag = "promotion_rejected",
+        rider_id = %rider_id,
+        code = %code,
+        reason = reason.as_str(),
+        "Promotion validation rejected"
+    );
+}

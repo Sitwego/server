@@ -1,3 +1,8 @@
+// Each integration test binary compiles this module separately and uses only
+// the helpers it needs, so anything used by one binary looks dead to the
+// others. That is a limitation of Rust's tests/common layout, not unused code.
+#![allow(dead_code)]
+
 //! Shared harness for the promotion integration tests.
 //!
 //! These tests need a REAL PostgreSQL with PostGIS — the invariants under test
@@ -188,6 +193,38 @@ pub async fn seed_ride_request(
         .expect("seed ride request");
 
     ride_id
+}
+
+/// Promotes a seeded ride request into a `ride` row (what `start_ride` does),
+/// so completion-path and ride-history tests have something to read.
+pub async fn seed_ride(
+    db: &Database,
+    ride_id: &str,
+    rider_id: &str,
+    driver_id: &str,
+    fare: i64,
+    status: &str,
+) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO ride
+                (id, customer_id, status, driver_id, otp, tracking_url, fare,
+                 trip_start_time, created_at, updated_at, traveled_distance,
+                 safety_alert_triggered)
+            VALUES ($1, $2, $3, $4, '1234', '', $5, NOW(), NOW(), NOW(), 0, false)
+            "#,
+            vec![
+                ride_id.into(),
+                rider_id.into(),
+                status.into(),
+                driver_id.into(),
+                fare.into(),
+            ],
+        ))
+        .await
+        .expect("seed ride");
 }
 
 /// Backdates a reservation so the reaper considers it stale without the test

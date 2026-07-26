@@ -95,6 +95,25 @@ pub struct Config {
     /// Individual templates may override it.
     #[serde(default = "default_email_from")]
     pub email_from: String,
+    /// Master switch for the ride-discount subsystem. Off by default so the
+    /// code can ship dark: with this false the rider endpoints are not routed,
+    /// booking ignores any `promotion_code`, and the reservation reaper does
+    /// not run. Turn it on only after a real end-to-end ride has been verified
+    /// to credit the driver the FULL fare (see docs/promotions.md).
+    #[serde(default)]
+    pub promotions_enabled: bool,
+    /// How long a reservation may sit unresolved before the reaper releases it
+    /// and returns its budget to the campaign.
+    #[serde(default = "default_reservation_ttl_minutes")]
+    pub promotion_reservation_ttl_minutes: i64,
+    /// Ceiling on how far the settled discount may exceed the reserved
+    /// estimate, as a percentage of that estimate. A fare that moves after
+    /// booking (detour, waiting time) legitimately moves the discount, but an
+    /// anomalous fare must not be able to drain a campaign budget in one ride;
+    /// beyond this the discount is clamped back to the estimate and a warning
+    /// is emitted.
+    #[serde(default = "default_discount_variance_percent")]
+    pub promotion_variance_tolerance_percent: i64,
 }
 
 fn default_email_from() -> String {
@@ -111,6 +130,14 @@ fn default_referral_reward_type() -> String {
 
 fn default_referral_reward_value() -> f64 {
     100.0
+}
+
+fn default_reservation_ttl_minutes() -> i64 {
+    30
+}
+
+fn default_discount_variance_percent() -> i64 {
+    50
 }
 
 impl Config {
