@@ -8,6 +8,7 @@
 //! existing business logic — they never reimplement billing rules.
 
 pub mod email_templates;
+pub mod promotions;
 
 use std::sync::Arc;
 
@@ -117,6 +118,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         )
         // --- email template editor ---
         .merge(email_templates::routes())
+        // --- ride discount campaigns ---
+        .merge(promotions::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,

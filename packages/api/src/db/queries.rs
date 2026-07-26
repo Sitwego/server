@@ -11,6 +11,7 @@ pub mod ipn;
 pub mod preferences;
 pub mod profile;
 pub mod promotions;
+pub mod promotions_admin;
 pub mod rating;
 pub mod referral;
 pub mod ride;
