@@ -1,0 +1,350 @@
+{
+  "info": {
+    "name": "Sitwego — Ride discounts (rider)",
+    "description": "Rider-facing promotion endpoints, in the order a booking actually uses them.\n\nAll of these need PROMOTIONS_ENABLED=true on the api service. With the flag off, `validate` answers INVALID_CODE for every code and `available` returns an empty list — that is the dark-launch state, not a bug.\n\nHappy path:\n1. `1. fare estimate` — needed first: it mints the `search_req_id` the booking is keyed on and tells you the fare to quote a discount against. Harvests `search_req_id`, `ride_fare`, `ride_dx`, `ride_duration_s` into collection variables.\n2. `2. available offers` — what this rider can use right now (the Offers screen).\n3. `3. validate code` — UI feedback only. It holds no budget and the booking does NOT trust its answer; it re-checks everything under a row lock. A campaign paused between the two is refused even though this said yes.\n4. `4. book with promotion` — reserves the discount as part of the booking. The response carries a `promotion` object when one was applied; its absence means the ride is at FULL price, whether or not you sent a code.\n5. `5a`/`5b` cancel — releases the reservation and returns the budget to the campaign.\n\nA promotion never blocks a ride. An unknown code, an ineligible rider, an exhausted campaign or a database fault all fall through to a normal full-price booking, so a missing `promotion` field in step 4 is a legitimate outcome worth checking for.\n\nAdmin operations (creating and activating the campaigns these codes belong to) are in the SEPARATE `promotions-admin` collection — they live on a different, private listener.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{customer_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://localhost:8000",
+      "type": "string"
+    },
+    {
+      "key": "customer_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "promotion_code",
+      "value": "SWG-XXXXXXXX",
+      "type": "string"
+    },
+    {
+      "key": "search_req_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "ride_fare",
+      "value": "400",
+      "type": "string"
+    },
+    {
+      "key": "ride_dx",
+      "value": "200.0",
+      "type": "string"
+    },
+    {
+      "key": "ride_duration_s",
+      "value": "900",
+      "type": "string"
+    },
+    {
+      "key": "ride_type",
+      "value": "Swift",
+      "type": "string"
+    },
+    {
+      "key": "pickup_lat",
+      "value": "-1.269874566297909",
+      "type": "string"
+    },
+    {
+      "key": "pickup_lng",
+      "value": "36.60392144129637",
+      "type": "string"
+    },
+    {
+      "key": "dropoff_lat",
+      "value": "-1.2844653831469248",
+      "type": "string"
+    },
+    {
+      "key": "dropoff_lng",
+      "value": "36.622000257119645",
+      "type": "string"
+    },
+    {
+      "key": "ride_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "applied_promotion_id",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. fare estimate",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"from\": {\n        \"geo_point\": {\n            \"lat\": {{pickup_lat}},\n            \"lon\": {{pickup_lng}}\n        }\n    },\n    \"to\": {\n        \"geo_point\": {\n            \"lat\": {{dropoff_lat}},\n            \"lon\": {{dropoff_lng}}\n        }\n    }\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/ride-fair-estimation",
+          "host": ["{{base_url}}"],
+          "path": ["ride-fair-estimation"]
+        },
+        "description": "Not a promotion endpoint, but every promotion call needs its output: the `search_req_id` that the booking is keyed on, and a fare to quote the discount against.\n\nThe test script harvests `search_req_id`, and takes the first category's `final_fare` as `ride_fare`. Change `ride_type` if you want a different category — the discount is checked against the category you actually book."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "",
+              "// The booking is keyed on this id, and so is the reservation.",
+              "pm.collectionVariables.set('search_req_id', body.search_req_id);",
+              "pm.collectionVariables.set('ride_dx', body.distance);",
+              "",
+              "// duration is [seconds, unit]; the booking wants the number.",
+              "if (Array.isArray(body.duration)) {",
+              "    pm.collectionVariables.set('ride_duration_s', body.duration[0]);",
+              "}",
+              "",
+              "// Quote against the category we intend to book.",
+              "const wanted = pm.collectionVariables.get('ride_type');",
+              "const match = (body.estimates || []).find(e => e.category === wanted)",
+              "    || (body.estimates || [])[0];",
+              "if (match) {",
+              "    pm.collectionVariables.set('ride_fare', Math.round(match.final_fare));",
+              "    pm.collectionVariables.set('ride_type', match.category);",
+              "}",
+              "",
+              "pm.test('got a search_req_id to book with', function () {",
+              "    pm.expect(pm.collectionVariables.get('search_req_id')).to.be.a('string').and.not.empty;",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "2. available offers",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/promotions/available?ride_type={{ride_type}}&estimated_fare={{ride_fare}}&pickup_lat={{pickup_lat}}&pickup_lng={{pickup_lng}}",
+          "host": ["{{base_url}}"],
+          "path": ["api", "promotions", "available"],
+          "query": [
+            { "key": "ride_type", "value": "{{ride_type}}" },
+            { "key": "estimated_fare", "value": "{{ride_fare}}" },
+            { "key": "pickup_lat", "value": "{{pickup_lat}}" },
+            { "key": "pickup_lng", "value": "{{pickup_lng}}" }
+          ]
+        },
+        "description": "Powers the Offers screen. Returns ONLY campaigns this rider can actually use for this ride, sorted best value first.\n\nThat is a deliberate pair of guarantees: a code listed here will not be refused at booking, and a campaign the rider is not entitled to is never revealed to them. So a campaign that is paused, exhausted, below its minimum fare, for another vehicle category, already used by this rider, or whose remaining budget cannot cover this ride's discount simply will not appear.\n\n`auto_apply: true` means the discount applies with no code typed — step 4 picks the best such campaign when you send no `promotion_code`.\n\nAn empty list is a normal answer. Check PROMOTIONS_ENABLED before assuming something is broken."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const offers = pm.response.json();",
+              "",
+              "// Load the best offer into promotion_code so step 3/4 can use it.",
+              "if (Array.isArray(offers) && offers.length > 0) {",
+              "    pm.collectionVariables.set('promotion_code', offers[0].code);",
+              "    console.log('best offer:', offers[0].code, '=> KES', offers[0].discount_amount, 'off');",
+              "} else {",
+              "    console.log('no offers for this rider/ride — check PROMOTIONS_ENABLED and that a campaign is active');",
+              "}",
+              "",
+              "pm.test('response is a list', function () {",
+              "    pm.expect(pm.response.json()).to.be.an('array');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "3. validate code",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"code\": \"{{promotion_code}}\",\n    \"ride_type\": \"{{ride_type}}\",\n    \"estimated_fare\": {{ride_fare}},\n    \"pickup_lat\": {{pickup_lat}},\n    \"pickup_lng\": {{pickup_lng}}\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/api/promotions/validate",
+          "host": ["{{base_url}}"],
+          "path": ["api", "promotions", "validate"]
+        },
+        "description": "UI feedback only — \"code applied, you save KES 50\" before the rider commits.\n\nTwo things it deliberately does NOT do:\n- It holds no budget. Call it fifty times and the campaign is untouched.\n- It returns nothing the booking trusts. No token, no reservation. Step 4 re-runs the whole evaluation under the campaign's row lock, so a campaign paused in between is refused even though this said yes.\n\nOn failure `valid` is false and `reason` carries a stable machine code. Reasons that would confirm a guessed code names a real campaign (NOT_ACTIVE, EXPIRED, EXHAUSTED) are reported as INVALID_CODE; actionable ones (BELOW_MIN_FARE, RIDER_LIMIT_REACHED, RIDE_TYPE_INELIGIBLE, OUTSIDE_SERVICE_AREA, NOT_FIRST_RIDE, BUDGET_EXHAUSTED) come through as themselves.\n\nRATE LIMIT: 10 attempts per 5 minutes, per rider AND per IP, fail-closed. It answers \"is this a real code\", so an open one is an enumeration oracle. Expect 429s if you hammer it."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "",
+              "if (body.valid) {",
+              "    console.log('KES', body.discount_amount, 'off =>', body.discounted_fare);",
+              "} else {",
+              "    console.log('refused:', body.reason);",
+              "}",
+              "",
+              "pm.test('answer is a definite yes or no', function () {",
+              "    pm.expect(body).to.have.property('valid');",
+              "    if (!body.valid) { pm.expect(body.reason).to.be.a('string'); }",
+              "});",
+              "",
+              "pm.test('validation reserved nothing', function () {",
+              "    // No reservation id, no token: there is deliberately nothing here",
+              "    // for the booking to trust.",
+              "    pm.expect(body).to.not.have.property('reservation_id');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "4. book with promotion",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"from\": {\n        \"geo_point\": {\n            \"lat\": {{pickup_lat}},\n            \"lon\": {{pickup_lng}}\n        }\n    },\n    \"to\": {\n        \"geo_point\": {\n            \"lat\": {{dropoff_lat}},\n            \"lon\": {{dropoff_lng}}\n        }\n    },\n    \"stops\": [],\n    \"fare\": {{ride_fare}},\n    \"dx\": {{ride_dx}},\n    \"duration\": {{ride_duration_s}},\n    \"radius\": 2000.0,\n    \"vehicle_type\": [\n        \"{{ride_type}}\"\n    ],\n    \"promotion_code\": \"{{promotion_code}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/send-ride-request?q={{search_req_id}}",
+          "host": ["{{base_url}}"],
+          "path": ["send-ride-request"],
+          "query": [
+            {
+              "key": "q",
+              "value": "{{search_req_id}}"
+            }
+          ]
+        },
+        "description": "The normal booking endpoint, plus one optional field: `promotion_code`.\n\nThe discount is reserved as part of THIS request rather than through a separate \"apply discount\" call, so the booking and the reservation cannot diverge. The reservation is taken after the request is registered and before dispatch is enqueued; if enqueueing then fails, the hold is released rather than stranded.\n\nCheck the `promotion` object in the response. Its ABSENCE means the ride is at full price — which is a legitimate outcome for an unknown code, an ineligible rider, an exhausted campaign, or a database fault. A promotion never blocks a ride: refusing to dispatch because a discount failed would trade a real ride for a discount. The reason is in the server logs (`tag=promotion_rejected`).\n\nAUTO-APPLY: delete the `promotion_code` line entirely and the server picks the best auto-apply campaign this rider qualifies for. Send a code and you get THAT code or nothing — it will never silently substitute a different promotion for the one you asked for."
+        },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "",
+              "if (body.resp && body.resp[0]) {",
+              "    pm.collectionVariables.set('ride_id', body.resp[0]);",
+              "}",
+              "",
+              "if (body.promotion) {",
+              "    console.log('discount applied: KES', body.promotion.discount_amount,",
+              "                '=> rider pays', body.promotion.discounted_fare);",
+              "    pm.collectionVariables.set('applied_promotion_id', body.promotion.promotion_id);",
+              "} else {",
+              "    console.log('NO discount applied — this ride is at full price.',",
+              "                'Check the server log for tag=promotion_rejected.');",
+              "}",
+              "",
+              "pm.test('booking was accepted', function () {",
+              "    pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test('conservation holds when a discount applied', function () {",
+              "    if (!body.promotion) { return; }  // full-price booking: nothing to check",
+              "    const fare = Number(pm.collectionVariables.get('ride_fare'));",
+              "    pm.expect(body.promotion.discounted_fare + body.promotion.discount_amount)",
+              "      .to.eql(fare);",
+              "    pm.expect(body.promotion.discounted_fare).to.be.at.least(0);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "5a. cancel before a driver accepts",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "url": {
+          "raw": "{{base_url}}/api/rider-cancel-ride-request/{{ride_id}}",
+          "host": ["{{base_url}}"],
+          "path": ["api", "rider-cancel-ride-request", "{{ride_id}}"]
+        },
+        "description": "The rider abandoned the search before any driver accepted. Nothing downstream will ever settle this booking, so the reservation is released here and the budget goes straight back to the campaign.\n\nIdempotent — the rider app retries cancels, and a repeat must not double-refund. Always answers 200, including when dispatch had already finished."
+      },
+      "response": []
+    },
+    {
+      "name": "5b. cancel after a driver accepted",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"ride_path_id\": \"\",\n    \"reason\": \"Rider no longer needs the ride\",\n    \"note\": null\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{base_url}}/api/cancel-ride/{{ride_id}}?account_type=customer",
+          "host": ["{{base_url}}"],
+          "path": ["api", "cancel-ride", "{{ride_id}}"],
+          "query": [
+            {
+              "key": "account_type",
+              "value": "customer",
+              "description": "customer | driver | admin — must match the authenticated caller"
+            }
+          ]
+        },
+        "description": "Post-accept cancel. Releases the reservation, attributed to whichever side cancelled so the campaign report stays honest about why budget came back.\n\nA cancellation FEE, if one is charged, is unaffected — discounts never apply to it.\n\nIdempotent: cancelling an already-cancelled ride returns 200. A completed ride returns 410 Gone."
+      },
+      "response": []
+    }
+  ]
+}

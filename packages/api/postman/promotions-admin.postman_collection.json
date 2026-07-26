@@ -1,0 +1,255 @@
+{
+  "info": {
+    "name": "Sitwego — Ride discounts (admin)",
+    "description": "Campaign management on the PRIVATE admin plane.\n\nThis is a separate listener from the rider API (`ADMIN_BIND_ADDR:ADMIN_PORT`, default port 8081), bound to a private interface and never reachable from the internet. It only starts at all when `ADMIN_INTERNAL_TOKEN` is non-empty. That is why these requests are a separate collection from the rider ones — different host, different auth, different trust model.\n\nEvery request carries two headers, set once at collection level:\n- `X-Internal-Token` — transport trust between the BFF and the core.\n- `X-Admin-Actor` — WHO is doing this. Required on every mutation, because an audit trail that cannot name a person is not an audit trail. Set it to your own admin id before using this collection.\n\nCampaign lifecycle, in order:\n1. `create (draft)` — never live on creation; activation is a deliberate second act.\n2. `patch (draft only)` — free editing while draft.\n3. `activate` — from here the campaign spends real money.\n4. `metrics` — burn rate, redemption states, projected exhaustion.\n5. `pause` — takes effect on the next booking.\n\nTHE RULE THAT SURPRISES PEOPLE: once a campaign is activated its rules are FROZEN. Only `status` and `budget_cap` can change afterwards, and `budget_cap` only upward. A live campaign has riders holding quotes and reservations holding budget against its terms; changing the discount or the window underneath them would retroactively alter what those bookings agreed to. If the rules are wrong: pause it and create a new one.\n\nSee `docs/promotions.md` for the dark-launch checklist and what each alert means.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "admin_url",
+      "value": "http://127.0.0.1:8081",
+      "type": "string"
+    },
+    {
+      "key": "internal_token",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "admin_actor",
+      "value": "admin-your-name",
+      "type": "string"
+    },
+    {
+      "key": "promotion_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "redemption_id",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. create (draft)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" },
+          { "key": "X-Admin-Actor", "value": "{{admin_actor}}", "type": "text" },
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"name\": \"Nairobi launch week\",\n    \"description\": \"KES 50 off your ride\",\n\n    \"discount_type\": \"fixed_amount\",\n    \"value\": 50,\n    \"max_discount\": null,\n\n    \"min_fare\": 0,\n    \"ride_types\": [],\n\n    \"valid_from\": \"2026-08-01T00:00:00Z\",\n    \"valid_until\": \"2026-08-08T00:00:00Z\",\n\n    \"max_total_redemptions\": 500,\n    \"max_per_rider\": 1,\n    \"first_ride_only\": false,\n\n    \"budget_cap\": 25000,\n    \"auto_apply\": false,\n    \"channel\": \"sitwego_app\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions"]
+        },
+        "description": "Creates the campaign as DRAFT. It cannot be redeemed until you activate it.\n\nFields:\n- `discount_type`: `fixed_amount` | `percentage` | `flat_fare`.\n- `value`: whole KES — EXCEPT for `percentage`, where it is BASIS POINTS (2500 = 25%).\n- `max_discount`: REQUIRED for `percentage`, rejected as missing otherwise. Without a cap, one anomalous fare can consume the whole budget in a single ride.\n- `flat_fare`: `value` is what the rider ends up paying, not the amount off.\n- `min_fare`: minimum ORIGINAL fare for the promotion to apply.\n- `ride_types`: `[]` means every category; otherwise VehicleCategory names, e.g. `[\"Swift\",\"Bike\"]`.\n- `max_per_rider`: at least 1.\n- `first_ride_only`: eligibility is decided for the PERSON, not the account — a rider who deletes and reinstalls does not re-qualify (matched on phone hash and device id).\n- `budget_cap`: ALWAYS set this. An uncapped campaign can only be stopped by pausing it, and until someone notices it keeps spending.\n- `auto_apply`: applies with no code typed.\n- `channel`: keep `sitwego_app`. `beckn_bap` rides are refused with CHANNEL_INELIGIBLE — cross-network settlement policy is unresolved.\n- `code`: omit it and an unambiguous one is generated (`SWG-7K3MQXA9`; no 0/O or 1/I/L, because people type these off posters).\n- `geo_scope_polygon`: optional GeoJSON polygon bounding the service area.\n\n`stackable` is not accepted: v1 allows one promotion per ride and the database refuses anything else."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "if (pm.response.code === 201) {",
+              "    const body = pm.response.json();",
+              "    pm.collectionVariables.set('promotion_id', body.id);",
+              "    console.log('created', body.code, '(draft) —', body.id);",
+              "    console.log('give this code to the rider collection:', body.code);",
+              "}",
+              "",
+              "pm.test('created as a draft, spending nothing yet', function () {",
+              "    pm.response.to.have.status(201);",
+              "    const body = pm.response.json();",
+              "    pm.expect(body.status).to.eql('draft');",
+              "    pm.expect(body.budget_spent).to.eql(0);",
+              "    pm.expect(body.stackable).to.eql(false);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "2. patch (draft only)",
+      "request": {
+        "method": "PATCH",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" },
+          { "key": "X-Admin-Actor", "value": "{{admin_actor}}", "type": "text" },
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"value\": 75,\n    \"min_fare\": 200\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions/{{promotion_id}}",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions", "{{promotion_id}}"]
+        },
+        "description": "Every field is optional; absent means leave alone.\n\nWhile the campaign is DRAFT you can change anything. Once ACTIVATED the rules freeze and this returns 400 for any rule field — only `budget_cap` gets through, and only upward.\n\nTwo refusals worth knowing:\n- `budget_cap` below `budget_spent` is rejected: it would put the campaign instantly over budget and strand live reservations.\n- Lowering a live cap at all is rejected, even above current spend.\n\nTopping up a running campaign is the normal, allowed live change:\n`{ \"budget_cap\": 50000 }`"
+      },
+      "response": []
+    },
+    {
+      "name": "3. activate",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" },
+          { "key": "X-Admin-Actor", "value": "{{admin_actor}}", "type": "text" }
+        ],
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions/{{promotion_id}}/activate",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions", "{{promotion_id}}", "activate"]
+        },
+        "description": "The campaign goes live and can now spend platform money. Rules freeze at this point.\n\nRefused if the validity window has already closed — that would create something which could never be redeemed.\n\nRiders still need PROMOTIONS_ENABLED=true on the api service before any of this reaches them."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('campaign is live', function () {",
+              "    pm.response.to.have.status(200);",
+              "    pm.expect(pm.response.json().status).to.eql('active');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "4. metrics",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" }
+        ],
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions/{{promotion_id}}/metrics",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions", "{{promotion_id}}", "metrics"]
+        },
+        "description": "How to read the numbers:\n\n- `budget_spent` — COMMITTED: settled discounts plus reservations still in flight.\n- `settled_discount` — money actually spent on completed rides.\n- `reserved` / `applied` / `released` — redemptions by state. Released ones returned their budget.\n- `daily_burn_rate` — average KES/day since `valid_from`, not since the first redemption, so a campaign nobody uses correctly reads as near zero.\n- `projected_exhaustion` — when the budget runs out at the current rate. Null for an uncapped campaign or one with no spend.\n- `daily_redemptions` — per-day counts and discount, oldest first.\n\n`budget_spent` exceeding `settled_discount` is normal — the gap is live bookings. A large and GROWING gap means reservations are not resolving; check the reaper (`tag=promotion_reaper`, runs every 5 min)."
+      },
+      "response": []
+    },
+    {
+      "name": "5. pause",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" },
+          { "key": "X-Admin-Actor", "value": "{{admin_actor}}", "type": "text" }
+        ],
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions/{{promotion_id}}/pause",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions", "{{promotion_id}}", "pause"]
+        },
+        "description": "Stops further redemptions. Takes effect on the NEXT booking — status is re-checked under a row lock at reservation time, not cached, so there is no window where a paused campaign keeps redeeming.\n\nRides already in flight keep the discount they were promised. That is intentional: the rider agreed a fare and a reservation is already holding the budget for it.\n\nThis is the emergency stop. Use it before investigating anything that looks like overspend."
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('campaign is paused', function () {",
+              "    pm.response.to.have.status(200);",
+              "    pm.expect(pm.response.json().status).to.eql('paused');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "response": []
+    },
+    {
+      "name": "list campaigns",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" }
+        ],
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions?limit=100&offset=0",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions"],
+          "query": [
+            { "key": "limit", "value": "100", "description": "max 500" },
+            { "key": "offset", "value": "0" }
+          ]
+        },
+        "description": "Newest first. Read-only, so no actor header is required."
+      },
+      "response": []
+    },
+    {
+      "name": "get one campaign",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" }
+        ],
+        "url": {
+          "raw": "{{admin_url}}/admin/promotions/{{promotion_id}}",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "promotions", "{{promotion_id}}"]
+        },
+        "description": "The full campaign row including its live counters (`budget_spent`, `redemption_count`) and current status."
+      },
+      "response": []
+    },
+    {
+      "name": "reverse a redemption",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "X-Internal-Token", "value": "{{internal_token}}", "type": "text" },
+          { "key": "X-Admin-Actor", "value": "{{admin_actor}}", "type": "text" },
+          { "key": "Content-Type", "value": "application/json", "type": "text" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"reason\": \"duplicate booking, rider charged twice\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": {
+          "raw": "{{admin_url}}/admin/redemptions/{{redemption_id}}/reverse",
+          "host": ["{{admin_url}}"],
+          "path": ["admin", "redemptions", "{{redemption_id}}", "reverse"]
+        },
+        "description": "Support action for a booking stuck holding budget. Releases the reservation and returns the money to the campaign.\n\nWorks ONLY on a still-reserved redemption. That is not an oversight: reversing an APPLIED one would claw back a credit already paid to a driver for a ride they completed — precisely what this subsystem exists to never do. Those need a billing correction against the subscription instead, and you get a 410 with that explanation.\n\n`reason` is mandatory and is written to `promotions_audit` alongside the actor.\n\nFind a stuck redemption id with:\n```sql\nSELECT id, ride_id, rider_id, estimated_discount, reserved_at\n  FROM promotion_redemptions\n WHERE state = 'reserved'\n   AND reserved_at < NOW() - interval '1 hour';\n```"
+      },
+      "response": []
+    }
+  ]
+}
