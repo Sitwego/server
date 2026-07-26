@@ -51,21 +51,56 @@ pub async fn connect() -> Arc<Database> {
     )
 }
 
-/// A rider profile row, since redemptions FK onto `profile`.
+/// A rider profile row, since redemptions FK onto `profile`. No customer row
+/// and no device id, so this rider has no identity anchors.
 pub async fn seed_rider(db: &Database) -> String {
+    seed_rider_with_identity(db, None, None).await
+}
+
+/// A rider with the identity anchors the first-ride abuse controls key on:
+/// `customer.phone_hash` and `profile.client_device_id`. Pass the same values
+/// for two riders to model one person with two accounts.
+pub async fn seed_rider_with_identity(
+    db: &Database,
+    phone_hash: Option<&str>,
+    device_id: Option<&str>,
+) -> String {
     let id = ulid_string();
     db.conn()
         .execute(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"
             INSERT INTO profile (id, nonce, encrypted_key, contact_data,
-                                 first_name, last_name, gender)
-            VALUES ($1, '\x00', '\x00', '\x00', 'Test', 'Rider', 'unspecified')
+                                 first_name, last_name, gender,
+                                 client_device_id)
+            VALUES ($1, '\x00', '\x00', '\x00', 'Test', 'Rider',
+                    'unspecified', $2)
             "#,
-            vec![id.clone().into()],
+            vec![id.clone().into(), device_id.into()],
         ))
         .await
-        .expect("seed rider");
+        .expect("seed rider profile");
+
+    // The customer row carries phone_hash; only created when one is supplied,
+    // so seed_rider() models a rider the anchors cannot identify.
+    if let Some(phone_hash) = phone_hash {
+        db.conn()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                r#"
+                INSERT INTO customer (id, password, email_hash, phone_hash)
+                VALUES ($1, 'x', $2, $3)
+                "#,
+                vec![
+                    id.clone().into(),
+                    format!("email-{id}").into(),
+                    phone_hash.into(),
+                ],
+            ))
+            .await
+            .expect("seed customer");
+    }
+
     id
 }
 

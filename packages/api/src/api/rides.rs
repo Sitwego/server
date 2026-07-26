@@ -64,6 +64,7 @@ use crate::{
         get_fair_estimates::{FareEstimate, GetFairEstimates},
         promotions::{
             PromotionQueries, ReservationOutcome, ReservationRequest,
+            rider_identity_anchors,
         },
         ride::RideQueries,
         ride_fare::RideFareQueries,
@@ -851,14 +852,19 @@ async fn reserve_booking_promotion(
         }
     };
 
+    // Snapshotted onto the redemption so a first-ride offer can still be
+    // matched to this person after the account is deleted and recreated.
+    let (phone_hash, device_id) =
+        rider_identity_anchors(&ctx.db, rider_id).await;
+
     let reservation_request = ReservationRequest {
         promotion_id: promotion.id.clone(),
         rider_id: rider_id.to_string(),
         ride_id: ride_id.to_string(),
         ride,
         pickup,
-        phone_hash: None,
-        device_id: None,
+        phone_hash,
+        device_id,
     };
 
     // "(auto)" distinguishes a codeless auto-apply pick from a code the rider

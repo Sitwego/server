@@ -949,8 +949,16 @@ async fn rider_facts<C: ConnectionTrait>(
     })
 }
 
-/// Whether this rider has ever completed a ride. `EXISTS` rather than a count:
-/// we only ever ask a yes/no question and the rider may have thousands.
+/// Whether this rider counts as a returning rider for first-ride offers.
+///
+/// Account age is the obvious signal and the useless one: deleting and
+/// recreating an account is free, and first-ride offers are the main fraud
+/// target in this market. So the question is asked of the PERSON, not the
+/// account — has anyone with this phone or this device completed a ride, or
+/// already taken a first-ride promotion?
+///
+/// `EXISTS` rather than a count: it is a yes/no question and a rider may have
+/// thousands of rides.
 async fn rider_has_completed_ride<C: ConnectionTrait>(
     conn: &C,
     rider_id: &str,
@@ -959,8 +967,45 @@ async fn rider_has_completed_ride<C: ConnectionTrait>(
         DbBackend::Postgres,
         r#"
         SELECT EXISTS (
+            -- This account has ridden.
             SELECT 1 FROM ride
-            WHERE customer_id = $1 AND status = 'Completed'
+             WHERE customer_id = $1 AND status = 'Completed'
+
+            UNION ALL
+
+            -- Or another account sharing this person's phone or device has,
+            -- which is the delete-and-reinstall path.
+            SELECT 1
+              FROM ride r
+              JOIN customer c ON c.id = r.customer_id
+              JOIN profile  p ON p.id = r.customer_id
+             WHERE r.status = 'Completed'
+               AND r.customer_id <> $1
+               AND (
+                     c.phone_hash = (SELECT phone_hash FROM customer WHERE id = $1)
+                     OR (
+                          p.client_device_id IS NOT NULL
+                          AND p.client_device_id =
+                              (SELECT client_device_id FROM profile WHERE id = $1)
+                        )
+                   )
+
+            UNION ALL
+
+            -- Or a first-ride promotion has already been taken on this phone
+            -- or device, even if that ride never completed.
+            SELECT 1
+              FROM promotion_redemptions pr
+              JOIN promotions pm ON pm.id = pr.promotion_id
+             WHERE pm.first_ride_only
+               AND pr.state <> 'released'
+               AND pr.rider_id <> $1
+               AND (
+                     (pr.phone_hash IS NOT NULL AND pr.phone_hash =
+                        (SELECT phone_hash FROM customer WHERE id = $1))
+                     OR (pr.device_id IS NOT NULL AND pr.device_id =
+                        (SELECT client_device_id FROM profile WHERE id = $1))
+                   )
         ) AS found
         "#,
         vec![Value::String(Some(Box::new(rider_id.to_string())))],
@@ -972,6 +1017,37 @@ async fn rider_has_completed_ride<C: ConnectionTrait>(
         .map_err(|err| AppError::DatabaseError(err.to_string()))?;
 
     Ok(row.map(|r| r.found).unwrap_or(false))
+}
+
+/// The rider's phone hash and device id, snapshotted onto a redemption so the
+/// check above still works after an account is deleted.
+pub async fn rider_identity_anchors(
+    db: &Database,
+    rider_id: &str,
+) -> (Option<String>, Option<String>) {
+    #[derive(Debug, FromQueryResult)]
+    struct Anchors {
+        phone_hash: Option<String>,
+        client_device_id: Option<String>,
+    }
+
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        SELECT c.phone_hash, p.client_device_id
+          FROM profile p
+          LEFT JOIN customer c ON c.id = p.id
+         WHERE p.id = $1
+        "#,
+        vec![Value::String(Some(Box::new(rider_id.to_string())))],
+    );
+
+    match Anchors::find_by_statement(stmt).one(db.conn()).await {
+        Ok(Some(a)) => (a.phone_hash, a.client_device_id),
+        // Anchors are an abuse control, not a correctness requirement — a
+        // lookup failure must not stop a rider booking a ride.
+        _ => (None, None),
+    }
 }
 
 /// Whether a database error is one of the two uniqueness guards we expect to
