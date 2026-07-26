@@ -1,0 +1,715 @@
+//! Database operations for promotions.
+//!
+//! The rules themselves are pure and live in `crate::promotions`; this module
+//! is only the I/O around them. The one thing that genuinely matters here is
+//! [`PromotionQueries::reserve_promotion`]: it is the single place where a
+//! campaign's budget and redemption caps can be overspent, and it is written
+//! to make that impossible under concurrent load (D4/D5).
+
+use chrono::Utc;
+use db_store::Database;
+use redis_store::r_types::AppError;
+use sea_orm::{
+    ActiveEnum, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction,
+    DbBackend, EntityTrait, FromQueryResult, IsolationLevel, PaginatorTrait,
+    QueryFilter, QuerySelect, Statement, TransactionTrait, Value,
+};
+use utils::{Result, gen_strings::ulid_string};
+
+use crate::promotions::eligibility::{self, RideContext, RiderFacts};
+use crate::promotions::rules::RejectionReason;
+use crate::schemas::promotion_redemptions::{
+    self, RedemptionState, ReleaseReason,
+};
+use crate::schemas::promotions::{self, PromotionStatus};
+
+/// Everything needed to reserve a discount for a specific booking.
+#[derive(Debug, Clone)]
+pub struct ReservationRequest {
+    pub promotion_id: String,
+    pub rider_id: String,
+    /// The booking's ULID — shared by the search request, the ride request and
+    /// eventually the ride row.
+    pub ride_id: String,
+    pub ride: RideContext,
+    /// Pickup point as `(lat, lon)`; only consulted for geo-scoped campaigns.
+    pub pickup: (f64, f64),
+    /// Identity anchors snapshotted onto the redemption for abuse control.
+    pub phone_hash: Option<String>,
+    pub device_id: Option<String>,
+}
+
+/// A reservation that succeeded: the row plus the discount it holds.
+#[derive(Debug, Clone)]
+pub struct Reservation {
+    pub redemption_id: String,
+    pub promotion_id: String,
+    pub discount: i64,
+    pub discounted_fare: i64,
+}
+
+/// Outcome of an attempt to reserve. A rejection is a normal, expected result —
+/// caps being reached is business as usual, not an error condition — so it is
+/// modelled in the success type and only genuine faults become `Err`.
+#[derive(Debug, Clone)]
+pub enum ReservationOutcome {
+    Reserved(Reservation),
+    Rejected(RejectionReason),
+}
+
+#[derive(Debug, FromQueryResult)]
+struct GeoCheck {
+    covered: bool,
+}
+
+/// Runs `f` inside a READ COMMITTED transaction.
+///
+/// The isolation level is load-bearing, not incidental. This module's
+/// correctness argument rests on `SELECT ... FOR UPDATE`: contending bookings
+/// must QUEUE on the campaign row and then re-read the counters the winner
+/// committed. That is exactly READ COMMITTED's behaviour. Under the
+/// SERIALIZABLE level used by `Database::transaction`, the waiter instead
+/// aborts with "could not serialize access due to concurrent update", so a
+/// burst of concurrent bookings would surface as errors rather than as orderly
+/// accept/reject decisions — and `db_store`'s retry helper currently never
+/// retries, so nothing would paper over it.
+async fn read_committed<F, Fut, T>(db: &Database, f: F) -> Result<T, AppError>
+where
+    F: FnOnce(DatabaseTransaction) -> Fut,
+    Fut: Future<Output = (DatabaseTransaction, Result<T, AppError>)>,
+{
+    let tx = db
+        .conn()
+        .begin_with_config(Some(IsolationLevel::ReadCommitted), None)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let (tx, result) = f(tx).await;
+
+    match result {
+        Ok(value) => {
+            tx.commit()
+                .await
+                .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+            Ok(value)
+        }
+        Err(err) => {
+            // Best-effort rollback: the original error is the useful one.
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct ExistsResult {
+    found: bool,
+}
+
+/// Reported by the reaper when the denormalised counters on `promotions` no
+/// longer match the redemption rows they summarise. Any nonzero drift means a
+/// transaction boundary is wrong and is alerted on.
+#[derive(Debug, Clone)]
+pub struct BudgetDrift {
+    pub promotion_id: String,
+    pub recorded_spent: i64,
+    pub actual_spent: i64,
+    pub recorded_count: i32,
+    pub actual_count: i64,
+}
+
+impl BudgetDrift {
+    pub fn is_drifted(&self) -> bool {
+        self.recorded_spent != self.actual_spent
+            || i64::from(self.recorded_count) != self.actual_count
+    }
+}
+
+pub trait PromotionQueries {
+    /// Look up an active-or-not campaign by rider-entered code. Case
+    /// insensitive; the caller normalises first.
+    fn find_promotion_by_code(
+        &self,
+        code: &str,
+    ) -> impl std::future::Future<
+        Output = Result<Option<promotions::Model>, AppError>,
+    > + Send;
+
+    /// Side-effect-free eligibility check for the validation endpoint.
+    /// Deliberately does NOT return anything the booking path trusts: booking
+    /// re-runs the whole evaluation under the row lock (D9).
+    fn validate_promotion(
+        &self,
+        promotion: &promotions::Model,
+        rider_id: &str,
+        ride: &RideContext,
+        pickup: (f64, f64),
+    ) -> impl std::future::Future<
+        Output = Result<Result<i64, RejectionReason>, AppError>,
+    > + Send;
+
+    /// Reserve a discount for a booking. See the implementation for the
+    /// concurrency argument.
+    fn reserve_promotion(
+        &self,
+        request: ReservationRequest,
+    ) -> impl std::future::Future<Output = Result<ReservationOutcome, AppError>> + Send;
+
+    /// Release a reservation, returning its held budget to the campaign.
+    /// Idempotent (D7): releasing an already-resolved redemption is a no-op
+    /// that reports `false`, never a double refund.
+    fn release_redemption(
+        &self,
+        ride_id: &str,
+        reason: ReleaseReason,
+    ) -> impl std::future::Future<Output = Result<bool, AppError>> + Send;
+
+    /// Release by redemption id rather than ride id — used by the reaper for
+    /// orphans that never got a ride, and by admin reversal.
+    fn release_redemption_by_id(
+        &self,
+        redemption_id: &str,
+        reason: ReleaseReason,
+    ) -> impl std::future::Future<Output = Result<bool, AppError>> + Send;
+
+    /// The reservation currently held against a ride, if any.
+    fn find_reservation_for_ride(
+        &self,
+        ride_id: &str,
+    ) -> impl std::future::Future<
+        Output = Result<Option<promotion_redemptions::Model>, AppError>,
+    > + Send;
+}
+
+impl PromotionQueries for Database {
+    async fn find_promotion_by_code(
+        &self,
+        code: &str,
+    ) -> Result<Option<promotions::Model>, AppError> {
+        let code = code.to_string();
+        promotions::Entity::find()
+            .filter(promotions::Column::Code.eq(code))
+            .one(self.conn())
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))
+    }
+
+    async fn validate_promotion(
+        &self,
+        promotion: &promotions::Model,
+        rider_id: &str,
+        ride: &RideContext,
+        pickup: (f64, f64),
+    ) -> Result<Result<i64, RejectionReason>, AppError> {
+        let conn = self.conn();
+        let geo_ok = geo_covers(conn, &promotion.id, pickup).await?;
+        let facts = rider_facts(
+            conn,
+            &promotion.id,
+            rider_id,
+            promotion.first_ride_only,
+        )
+        .await?;
+
+        let ride = RideContext {
+            geo_ok,
+            ..ride.clone()
+        };
+        Ok(eligibility::evaluate(
+            promotion,
+            &ride,
+            &facts,
+            Utc::now().fixed_offset(),
+        ))
+    }
+
+    async fn reserve_promotion(
+        &self,
+        request: ReservationRequest,
+    ) -> Result<ReservationOutcome, AppError> {
+        read_committed(self, |tx| async move {
+            let result = reserve_in_txn(&tx, &request).await;
+            (tx, result)
+        })
+        .await
+    }
+
+    async fn release_redemption(
+        &self,
+        ride_id: &str,
+        reason: ReleaseReason,
+    ) -> Result<bool, AppError> {
+        let ride_id = ride_id.to_string();
+        read_committed(self, |tx| async move {
+            let result = async {
+                let redemption = promotion_redemptions::Entity::find()
+                    .filter(promotion_redemptions::Column::RideId.eq(ride_id))
+                    .filter(
+                        promotion_redemptions::Column::State
+                            .eq(RedemptionState::Reserved),
+                    )
+                    .one(&tx)
+                    .await
+                    .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+                match redemption {
+                    Some(redemption) => {
+                        release_locked(&tx, redemption, reason).await
+                    }
+                    // Already applied, already released, or never existed.
+                    // All three are no-ops: this is called from cancel paths
+                    // that the apps retry.
+                    None => Ok(false),
+                }
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+    }
+
+    async fn release_redemption_by_id(
+        &self,
+        redemption_id: &str,
+        reason: ReleaseReason,
+    ) -> Result<bool, AppError> {
+        let redemption_id = redemption_id.to_string();
+        read_committed(self, |tx| async move {
+            let result = async {
+                let redemption =
+                    promotion_redemptions::Entity::find_by_id(&redemption_id)
+                        .filter(
+                            promotion_redemptions::Column::State
+                                .eq(RedemptionState::Reserved),
+                        )
+                        .one(&tx)
+                        .await
+                        .map_err(|err| {
+                            AppError::DatabaseError(err.to_string())
+                        })?;
+
+                match redemption {
+                    Some(redemption) => {
+                        release_locked(&tx, redemption, reason).await
+                    }
+                    None => Ok(false),
+                }
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+    }
+
+    async fn find_reservation_for_ride(
+        &self,
+        ride_id: &str,
+    ) -> Result<Option<promotion_redemptions::Model>, AppError> {
+        let ride_id = ride_id.to_string();
+        promotion_redemptions::Entity::find()
+            .filter(promotion_redemptions::Column::RideId.eq(ride_id))
+            .filter(
+                promotion_redemptions::Column::State
+                    .ne(RedemptionState::Released),
+            )
+            .one(self.conn())
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))
+    }
+}
+
+/// The reservation transaction body. Split out of the trait method so the
+/// isolation-level wrapper stays readable.
+async fn reserve_in_txn(
+    tx: &DatabaseTransaction,
+    request: &ReservationRequest,
+) -> Result<ReservationOutcome, AppError> {
+    // SELECT ... FOR UPDATE on the campaign row. This is what makes D4/D5
+    // hold: every concurrent booking of the same promotion queues here, so
+    // each one reads counters that already include every reservation
+    // committed before it. Replacing this with a read-then-write — or moving
+    // the counters to Redis — would reintroduce the overshoot it prevents.
+    //
+    // Promotion redemption is orders of magnitude colder than driver
+    // dispatch, so serialising on one row costs nothing we can measure.
+    let promo = promotions::Entity::find_by_id(&request.promotion_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(promo) = promo else {
+        return Ok(ReservationOutcome::Rejected(RejectionReason::InvalidCode));
+    };
+
+    // Re-check EVERYTHING under the lock rather than trusting the earlier
+    // validation call: the campaign may have been paused, exhausted or edited
+    // in between (D9).
+    let geo_ok = geo_covers(tx, &promo.id, request.pickup).await?;
+    let facts =
+        rider_facts(tx, &promo.id, &request.rider_id, promo.first_ride_only)
+            .await?;
+
+    let ride = RideContext {
+        geo_ok,
+        ..request.ride.clone()
+    };
+    let discount = match eligibility::evaluate(
+        &promo,
+        &ride,
+        &facts,
+        Utc::now().fixed_offset(),
+    ) {
+        Ok(discount) => discount,
+        Err(reason) => return Ok(ReservationOutcome::Rejected(reason)),
+    };
+
+    let redemption_id = ulid_string();
+    let redemption = promotion_redemptions::ActiveModel {
+        id: ActiveValue::Set(redemption_id.clone()),
+        promotion_id: ActiveValue::Set(promo.id.clone()),
+        rider_id: ActiveValue::Set(request.rider_id.clone()),
+        ride_id: ActiveValue::Set(Some(request.ride_id.clone())),
+        state: ActiveValue::Set(RedemptionState::Reserved),
+        estimated_discount: ActiveValue::Set(discount),
+        final_discount: ActiveValue::Set(None),
+        original_fare: ActiveValue::Set(None),
+        final_fare: ActiveValue::Set(None),
+        release_reason: ActiveValue::Set(None),
+        phone_hash: ActiveValue::Set(request.phone_hash.clone()),
+        device_id: ActiveValue::Set(request.device_id.clone()),
+        reserved_at: ActiveValue::Set(Utc::now().fixed_offset()),
+        resolved_at: ActiveValue::Set(None),
+    };
+
+    // The unique index on ride_id and the per-rider trigger can both fire
+    // here. Both are expected outcomes of a racing double-submit, not faults,
+    // so they map to a clean rejection instead of bubbling up as a 500.
+    if let Err(err) =
+        promotion_redemptions::Entity::insert(redemption).exec(tx).await
+    {
+        if is_uniqueness_conflict(&err) {
+            return Ok(ReservationOutcome::Rejected(
+                RejectionReason::RiderLimitReached,
+            ));
+        }
+        return Err(AppError::DatabaseError(err.to_string()));
+    }
+
+    // Counters move in the SAME transaction as the row they summarise — that
+    // is what keeps the reaper's reconciliation at zero drift.
+    let now_exhausted = promo.is_exhausted_after(discount);
+    let mut update = promotions::ActiveModel {
+        id: ActiveValue::Unchanged(promo.id.clone()),
+        budget_spent: ActiveValue::Set(promo.budget_spent + discount),
+        redemption_count: ActiveValue::Set(promo.redemption_count + 1),
+        updated_at: ActiveValue::Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    };
+    if now_exhausted {
+        update.status = ActiveValue::Set(PromotionStatus::Exhausted);
+    }
+    promotions::Entity::update(update)
+        .exec(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    Ok(ReservationOutcome::Reserved(Reservation {
+        redemption_id,
+        promotion_id: promo.id,
+        discount,
+        discounted_fare: request.ride.estimated_fare - discount,
+    }))
+}
+
+/// Moves a reserved redemption to `released` and refunds its held budget,
+/// taking the campaign row lock first so the refund cannot race a concurrent
+/// reservation's counter update.
+///
+/// Returns whether this call is the one that performed the release, which is
+/// how the callers stay idempotent (D7) — a second call finds nothing in
+/// `reserved` and reports `false` rather than refunding twice.
+async fn release_locked<C: ConnectionTrait>(
+    tx: &C,
+    redemption: promotion_redemptions::Model,
+    reason: ReleaseReason,
+) -> Result<bool, AppError> {
+    let promo = promotions::Entity::find_by_id(&redemption.promotion_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(promo) = promo else {
+        return Ok(false);
+    };
+
+    let refund = redemption.estimated_discount;
+    let promotion_id = redemption.promotion_id.clone();
+
+    // Raw SQL because the state/reason columns are Postgres enums and need an
+    // explicit cast; the guard on `state = 'reserved'` is what makes two
+    // concurrent releases resolve to exactly one refund.
+    let result = tx
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE promotion_redemptions
+               SET state = 'released'::redemption_state,
+                   release_reason = $2::redemption_release_reason,
+                   resolved_at = NOW()
+             WHERE id = $1
+               AND state = 'reserved'::redemption_state
+            "#,
+            vec![
+                Value::String(Some(Box::new(redemption.id.clone()))),
+                // ActiveEnum::to_value, not Display: strum's Display renders
+                // the Rust variant name (`RideCancelledRider`) while the
+                // Postgres label is `ride_cancelled_rider`.
+                Value::String(Some(Box::new(ActiveEnum::to_value(&reason)))),
+            ],
+        ))
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    // Refund the budget and free the redemption slot. `max(0)` guards the
+    // counters against ever going negative even if a drift already existed —
+    // the reaper reports that separately rather than letting it corrupt state.
+    let restored_spent = (promo.budget_spent - refund).max(0);
+    let restored_count = (promo.redemption_count - 1).max(0);
+
+    // A campaign parked in `exhausted` becomes usable again once a release
+    // frees capacity; without this a single cancelled ride would retire a
+    // campaign that still has budget.
+    let restored_status = if promo.status == PromotionStatus::Exhausted {
+        let has_room =
+            promo.max_total_redemptions.is_none_or(|cap| restored_count < cap)
+                && promo.budget_cap.is_none_or(|cap| restored_spent < cap);
+        if has_room {
+            Some(PromotionStatus::Active)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut update = promotions::ActiveModel {
+        id: ActiveValue::Unchanged(promotion_id),
+        budget_spent: ActiveValue::Set(restored_spent),
+        redemption_count: ActiveValue::Set(restored_count),
+        updated_at: ActiveValue::Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    };
+    if let Some(status) = restored_status {
+        update.status = ActiveValue::Set(status);
+    }
+    promotions::Entity::update(update).exec(tx).await?;
+
+    Ok(true)
+}
+
+/// Whether the pickup point falls inside the campaign's service area.
+/// Campaigns with no polygon cover everywhere.
+///
+/// Lives in SQL because the polygon is a PostGIS geography that never enters
+/// the SeaORM entity.
+async fn geo_covers<C: ConnectionTrait>(
+    conn: &C,
+    promotion_id: &str,
+    (lat, lon): (f64, f64),
+) -> Result<bool, AppError> {
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        SELECT (
+            geo_scope_polygon IS NULL
+            OR ST_Covers(
+                geo_scope_polygon,
+                ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography
+            )
+        ) AS covered
+        FROM promotions
+        WHERE id = $1
+        "#,
+        vec![
+            Value::String(Some(Box::new(promotion_id.to_string()))),
+            Value::Double(Some(lon)),
+            Value::Double(Some(lat)),
+        ],
+    );
+
+    let row = GeoCheck::find_by_statement(stmt)
+        .one(conn)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    // A missing row means the campaign vanished; treat as not covered and let
+    // the caller's own lookup produce the real rejection.
+    Ok(row.map(|r| r.covered).unwrap_or(false))
+}
+
+/// Gathers the rider-specific facts the pure eligibility check needs.
+/// `needs_first_ride` avoids the ride-history scan for the common case of a
+/// campaign that doesn't care.
+async fn rider_facts<C: ConnectionTrait>(
+    conn: &C,
+    promotion_id: &str,
+    rider_id: &str,
+    needs_first_ride: bool,
+) -> Result<RiderFacts, AppError> {
+    let active = promotion_redemptions::Entity::find()
+        .filter(promotion_redemptions::Column::PromotionId.eq(promotion_id))
+        .filter(promotion_redemptions::Column::RiderId.eq(rider_id))
+        .filter(
+            promotion_redemptions::Column::State.ne(RedemptionState::Released),
+        )
+        .count(conn)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let has_completed_ride = if needs_first_ride {
+        rider_has_completed_ride(conn, rider_id).await?
+    } else {
+        false
+    };
+
+    Ok(RiderFacts {
+        active_redemptions: active as i64,
+        has_completed_ride,
+    })
+}
+
+/// Whether this rider has ever completed a ride. `EXISTS` rather than a count:
+/// we only ever ask a yes/no question and the rider may have thousands.
+async fn rider_has_completed_ride<C: ConnectionTrait>(
+    conn: &C,
+    rider_id: &str,
+) -> Result<bool, AppError> {
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        SELECT EXISTS (
+            SELECT 1 FROM ride
+            WHERE customer_id = $1 AND status = 'Completed'
+        ) AS found
+        "#,
+        vec![Value::String(Some(Box::new(rider_id.to_string())))],
+    );
+
+    let row = ExistsResult::find_by_statement(stmt)
+        .one(conn)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    Ok(row.map(|r| r.found).unwrap_or(false))
+}
+
+/// Whether a database error is one of the two uniqueness guards we expect to
+/// lose races against: the one-promotion-per-ride index, or the per-rider cap
+/// trigger (which raises with the same SQLSTATE deliberately).
+fn is_uniqueness_conflict(err: &sea_orm::DbErr) -> bool {
+    let msg = err.to_string();
+    msg.contains("duplicate key value")
+        || msg.contains("per-rider redemption cap reached")
+}
+
+/// Recomputes each campaign's counters from its redemption rows so the reaper
+/// can compare them against the stored values. Any difference means a
+/// transaction boundary is wrong somewhere and is reported as critical.
+pub async fn budget_reconciliation(
+    db: &Database,
+) -> Result<Vec<BudgetDrift>, AppError> {
+    #[derive(Debug, FromQueryResult)]
+    struct DriftRow {
+        promotion_id: String,
+        recorded_spent: i64,
+        actual_spent: i64,
+        recorded_count: i32,
+        actual_count: i64,
+    }
+
+    let stmt = Statement::from_string(
+        DbBackend::Postgres,
+        r#"
+        SELECT
+            p.id AS promotion_id,
+            p.budget_spent AS recorded_spent,
+            COALESCE(SUM(
+                CASE r.state
+                    WHEN 'reserved' THEN r.estimated_discount
+                    WHEN 'applied'  THEN COALESCE(r.final_discount, r.estimated_discount)
+                    ELSE 0
+                END
+            ), 0)::bigint AS actual_spent,
+            p.redemption_count AS recorded_count,
+            COUNT(r.id) FILTER (WHERE r.state <> 'released')::bigint AS actual_count
+        FROM promotions p
+        LEFT JOIN promotion_redemptions r ON r.promotion_id = p.id
+        GROUP BY p.id, p.budget_spent, p.redemption_count
+        "#,
+    );
+
+    let rows = DriftRow::find_by_statement(stmt)
+        .all(db.conn())
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| BudgetDrift {
+            promotion_id: r.promotion_id,
+            recorded_spent: r.recorded_spent,
+            actual_spent: r.actual_spent,
+            recorded_count: r.recorded_count,
+            actual_count: r.actual_count,
+        })
+        .collect())
+}
+
+/// Reservations stuck in `reserved` past `ttl_minutes` whose booking can no
+/// longer complete. Dispatch has no terminal "no driver found" status, so
+/// without this sweep an abandoned search would hold campaign budget forever
+/// (D6).
+pub async fn find_stale_reservations(
+    db: &Database,
+    ttl_minutes: i64,
+) -> Result<Vec<promotion_redemptions::Model>, AppError> {
+    let cutoff =
+        Utc::now().fixed_offset() - chrono::Duration::minutes(ttl_minutes);
+
+    // Columns are listed explicitly with the enum ones cast to text: the
+    // entity's enums are String-backed, and a bare `r.*` hands back native
+    // Postgres enum values that the decoder rejects.
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        SELECT r.id, r.promotion_id, r.rider_id, r.ride_id,
+               r.state::text AS state,
+               r.estimated_discount, r.final_discount,
+               r.original_fare, r.final_fare,
+               r.release_reason::text AS release_reason,
+               r.phone_hash, r.device_id, r.reserved_at, r.resolved_at
+        FROM promotion_redemptions r
+        LEFT JOIN ride_requests rr ON rr.id = r.ride_id
+        WHERE r.state = 'reserved'
+          AND r.reserved_at < $1
+          -- Either dispatch never created a request row (no driver was ever
+          -- offered the ride), or it reached a state that will never settle.
+          AND (
+                rr.id IS NULL
+                OR rr.request_status IN ('Canceled', 'Expired', 'Failed')
+              )
+        "#,
+        vec![Value::ChronoDateTimeWithTimeZone(Some(Box::new(cutoff)))],
+    );
+
+    promotion_redemptions::Model::find_by_statement(stmt)
+        .all(db.conn())
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))
+}

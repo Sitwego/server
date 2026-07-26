@@ -24,6 +24,8 @@ pub fn ttl_to_datetime(ttl: &str) -> Result<DateTime<Utc>, ParseError> {
 ///
 /// # Example
 /// ```
+/// use api::helper::hash_password;
+///
 /// let hashed = hash_password("my_secure_password").unwrap();
 /// println!("Hashed password: {}", hashed);
 /// ```

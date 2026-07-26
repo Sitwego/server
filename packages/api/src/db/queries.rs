@@ -10,6 +10,7 @@ pub mod get_fair_estimates;
 pub mod ipn;
 pub mod preferences;
 pub mod profile;
+pub mod promotions;
 pub mod rating;
 pub mod referral;
 pub mod ride;

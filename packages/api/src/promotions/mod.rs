@@ -11,8 +11,10 @@
 //! database work lives in `crate::queries::promotions`. Callers that only need
 //! to price a discount should depend on [`rules`] alone.
 
+pub mod eligibility;
 pub mod rules;
 
+pub use eligibility::{RideContext, RiderFacts};
 pub use rules::{
     DiscountType, Money, PromotionRules, RejectionReason, compute_discount,
     normalize_code,

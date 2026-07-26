@@ -106,9 +106,16 @@ CREATE INDEX idx_redemptions_device_id
 -- transaction, which is serialized by SELECT ... FOR UPDATE on the promotion
 -- row. A partial unique index cannot express "at most max_per_rider rows"
 -- because the limit is per-promotion configuration, so the general case is
--- enforced here by a trigger that re-counts under that same lock. If the
--- application check is ever bypassed or regressed, this raises instead of
--- silently overspending the campaign.
+-- enforced by that locked re-count, with this trigger as a second line of
+-- defence against a sequential regression (a future code path that inserts a
+-- redemption without going through reserve_promotion).
+--
+-- NOTE: this trigger is NOT by itself a concurrency guard, and must not be
+-- mistaken for one. It counts COMMITTED rows, so simultaneous transactions do
+-- not see each other's pending inserts and would all pass it. Verified: with
+-- the row lock removed, 20 concurrent bookings by one rider all slipped past
+-- this trigger. The lock is what makes the cap hold; this catches the
+-- single-threaded mistakes the lock cannot.
 CREATE OR REPLACE FUNCTION enforce_max_per_rider() RETURNS TRIGGER AS $$
 DECLARE
     cap   INTEGER;
