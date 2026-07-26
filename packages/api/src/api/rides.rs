@@ -777,36 +777,6 @@ async fn reserve_booking_promotion(
         return None;
     }
 
-    let code = normalize_code(code?);
-    if code.is_empty() {
-        return None;
-    }
-
-    let promotion = match ctx.db.find_promotion_by_code(&code).await {
-        Ok(Some(promotion)) => promotion,
-        Ok(None) => {
-            tracing::info!(
-                tag = "promotion_rejected",
-                rider_id = %rider_id,
-                ride_id = %ride_id,
-                code = %code,
-                reason = RejectionReason::InvalidCode.as_str(),
-                "Unknown promotion code at booking"
-            );
-            return None;
-        }
-        Err(err) => {
-            tracing::error!(
-                tag = "promotion_rejected",
-                rider_id = %rider_id,
-                ride_id = %ride_id,
-                error = ?err,
-                "Failed to look up promotion; booking continues at full price"
-            );
-            return None;
-        }
-    };
-
     // The category the rider actually booked. `vehicle_type` carries the
     // requested set; the first entry is what the fare was quoted against.
     let ride_type = request
@@ -815,22 +785,85 @@ async fn reserve_booking_promotion(
         .and_then(|v| v.first())
         .map(|vc| vc.to_string())
         .unwrap_or_default();
+    let ride = RideContext {
+        ride_type,
+        estimated_fare: i64::from(request.fare),
+        channel: PromotionChannel::SitwegoApp,
+        // Recomputed against PostGIS inside the reservation transaction.
+        geo_ok: true,
+    };
+    let pickup = (request.from.geo_point.lat.0, request.from.geo_point.lon.0);
+
+    let code = code.map(normalize_code).filter(|c| !c.is_empty());
+
+    let promotion = match &code {
+        Some(code) => match ctx.db.find_promotion_by_code(code).await {
+            Ok(Some(promotion)) => promotion,
+            Ok(None) => {
+                tracing::info!(
+                    tag = "promotion_rejected",
+                    rider_id = %rider_id,
+                    ride_id = %ride_id,
+                    code = %code,
+                    reason = RejectionReason::InvalidCode.as_str(),
+                    "Unknown promotion code at booking"
+                );
+                return None;
+            }
+            Err(err) => {
+                tracing::error!(
+                    tag = "promotion_rejected",
+                    rider_id = %rider_id,
+                    ride_id = %ride_id,
+                    error = ?err,
+                    "Failed to look up promotion; booking continues at full price"
+                );
+                return None;
+            }
+        },
+        // No code supplied: fall back to the best auto-apply campaign this
+        // rider qualifies for. `eligible_promotions` returns best-value first
+        // and only includes campaigns that pass the full eligibility check, so
+        // the head is the right pick. A rider who entered a code gets THAT
+        // code or nothing — silently substituting a different promotion for
+        // the one they typed would be worse than applying none.
+        None => {
+            match ctx
+                .db
+                .eligible_promotions(rider_id, &ride, pickup, true)
+                .await
+            {
+                Ok(mut eligible) if !eligible.is_empty() => {
+                    eligible.remove(0).promotion
+                }
+                Ok(_) => return None,
+                Err(err) => {
+                    tracing::error!(
+                        tag = "promotion_rejected",
+                        rider_id = %rider_id,
+                        ride_id = %ride_id,
+                        error = ?err,
+                        "Failed to select an auto-apply promotion; booking continues at full price"
+                    );
+                    return None;
+                }
+            }
+        }
+    };
 
     let reservation_request = ReservationRequest {
         promotion_id: promotion.id.clone(),
         rider_id: rider_id.to_string(),
         ride_id: ride_id.to_string(),
-        ride: RideContext {
-            ride_type,
-            estimated_fare: i64::from(request.fare),
-            channel: PromotionChannel::SitwegoApp,
-            // Recomputed against PostGIS inside the reservation transaction.
-            geo_ok: true,
-        },
-        pickup: (request.from.geo_point.lat.0, request.from.geo_point.lon.0),
+        ride,
+        pickup,
         phone_hash: None,
         device_id: None,
     };
+
+    // "(auto)" distinguishes a codeless auto-apply pick from a code the rider
+    // typed, which matters when reading rejection logs.
+    let logged_code = code.as_deref().unwrap_or("(auto)");
 
     match ctx.db.reserve_promotion(reservation_request).await {
         Ok(ReservationOutcome::Reserved(reservation)) => {
@@ -839,6 +872,7 @@ async fn reserve_booking_promotion(
                 rider_id = %rider_id,
                 ride_id = %ride_id,
                 promotion_id = %reservation.promotion_id,
+                code = %logged_code,
                 discount = reservation.discount,
                 "Promotion reserved for booking"
             );
@@ -853,7 +887,7 @@ async fn reserve_booking_promotion(
                 tag = "promotion_rejected",
                 rider_id = %rider_id,
                 ride_id = %ride_id,
-                code = %code,
+                code = %logged_code,
                 reason = reason.as_str(),
                 "Promotion refused at booking"
             );

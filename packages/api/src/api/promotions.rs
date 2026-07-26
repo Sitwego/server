@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use axum::{Extension, Json};
+use axum::{Extension, Json, extract::Query};
 use redis_store::r_types::AppError;
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -131,6 +131,74 @@ pub async fn validate_promotion(
             Ok(Response::OK(ValidatePromotionResponse::rejected(surfaced)))
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AvailablePromotionsQuery {
+    pub ride_type: VehicleCategory,
+    pub estimated_fare: i64,
+    pub pickup_lat: f64,
+    pub pickup_lng: f64,
+}
+
+/// One offer as the rider sees it.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct AvailablePromotion {
+    pub promotion_id: String,
+    pub code: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub discount_amount: i64,
+    pub discounted_fare: i64,
+    pub expires_at: String,
+    /// True when the discount applies with no code entered.
+    pub auto_apply: bool,
+}
+
+/// `GET /api/promotions/available` — powers the Offers screen.
+///
+/// Returns only campaigns this rider can actually use for this ride, so a code
+/// shown here will not be refused at booking, and a campaign the rider is
+/// ineligible for is never revealed to them.
+pub async fn available_promotions(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(rider_id): Extension<String>,
+    Query(q): Query<AvailablePromotionsQuery>,
+) -> Result<Response<Vec<AvailablePromotion>>, AppError> {
+    if !ctx.config.promotions_enabled {
+        return Ok(Response::OK(Vec::new()));
+    }
+
+    let ride = RideContext {
+        ride_type: q.ride_type.to_string(),
+        estimated_fare: q.estimated_fare,
+        channel: PromotionChannel::SitwegoApp,
+        geo_ok: true,
+    };
+
+    let offers = ctx
+        .db
+        .eligible_promotions(
+            &rider_id,
+            &ride,
+            (q.pickup_lat, q.pickup_lng),
+            false,
+        )
+        .await?
+        .into_iter()
+        .map(|e| AvailablePromotion {
+            promotion_id: e.promotion.id,
+            code: e.promotion.code,
+            name: e.promotion.name,
+            description: e.promotion.description,
+            discount_amount: e.discount,
+            discounted_fare: q.estimated_fare - e.discount,
+            expires_at: e.promotion.valid_until.to_rfc3339(),
+            auto_apply: e.promotion.auto_apply,
+        })
+        .collect();
+
+    Ok(Response::OK(offers))
 }
 
 /// Every rejection is logged with its reason so "why are redemptions low" is

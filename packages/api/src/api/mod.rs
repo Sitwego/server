@@ -299,6 +299,13 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/api/promotions/validate",
             post(promotions::validate_promotion).layer(promo_layer),
         )
+        // The Offers screen. Not code-guessable — it only ever returns
+        // campaigns this rider is already entitled to — so the ordinary user
+        // limiter is enough here.
+        .route(
+            "/api/promotions/available",
+            get(promotions::available_promotions).layer(user_layer.clone()),
+        )
         // Driver referral programme + the wallet cash rewards land in.
         .route(
             "/driver/referral/code",

@@ -193,6 +193,32 @@ pub trait PromotionQueries {
         ride_id: &str,
         variance_tolerance_percent: i64,
     ) -> impl std::future::Future<Output = Result<Option<Settlement>, AppError>> + Send;
+
+    /// Campaigns this rider could actually use for the described ride,
+    /// best-value first.
+    ///
+    /// Only returns promotions that pass the FULL eligibility check, so the
+    /// Offers screen never shows a code the booking would then refuse — and,
+    /// just as importantly, never leaks a code the rider is not entitled to.
+    ///
+    /// `auto_apply_only` narrows it to codeless campaigns, which is how the
+    /// booking path picks a default when the rider supplied no code.
+    fn eligible_promotions(
+        &self,
+        rider_id: &str,
+        ride: &RideContext,
+        pickup: (f64, f64),
+        auto_apply_only: bool,
+    ) -> impl std::future::Future<
+        Output = Result<Vec<EligiblePromotion>, AppError>,
+    > + Send;
+}
+
+/// A campaign the rider can use right now, with what it is worth to them.
+#[derive(Debug, Clone)]
+pub struct EligiblePromotion {
+    pub promotion: promotions::Model,
+    pub discount: i64,
 }
 
 /// The result of settling one discounted ride.
@@ -328,6 +354,61 @@ impl PromotionQueries for Database {
             (tx, result)
         })
         .await
+    }
+
+    async fn eligible_promotions(
+        &self,
+        rider_id: &str,
+        ride: &RideContext,
+        pickup: (f64, f64),
+        auto_apply_only: bool,
+    ) -> Result<Vec<EligiblePromotion>, AppError> {
+        let conn = self.conn();
+        let now = Utc::now().fixed_offset();
+
+        // Narrow in SQL to campaigns that are at least live and in-window, so
+        // the per-campaign eligibility pass below only runs over plausible
+        // candidates rather than every campaign ever created.
+        let mut query = promotions::Entity::find()
+            .filter(promotions::Column::Status.eq(PromotionStatus::Active))
+            .filter(promotions::Column::ValidFrom.lte(now))
+            .filter(promotions::Column::ValidUntil.gt(now));
+        if auto_apply_only {
+            query = query.filter(promotions::Column::AutoApply.eq(true));
+        }
+
+        let candidates = query
+            .all(conn)
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+        let mut eligible = Vec::new();
+        for promo in candidates {
+            let geo_ok = geo_covers(conn, &promo.id, pickup).await?;
+            let facts =
+                rider_facts(conn, &promo.id, rider_id, promo.first_ride_only)
+                    .await?;
+            let ride = RideContext {
+                geo_ok,
+                ..ride.clone()
+            };
+            // The same evaluation booking will run. Anything that fails here
+            // is simply omitted — the rider is never shown a code they cannot
+            // use, and never shown one they are not entitled to.
+            if let Ok(discount) =
+                eligibility::evaluate(&promo, &ride, &facts, now)
+            {
+                eligible.push(EligiblePromotion {
+                    promotion: promo,
+                    discount,
+                });
+            }
+        }
+
+        // Best value first, so the Offers screen leads with the best deal and
+        // auto-apply can simply take the head.
+        eligible.sort_by_key(|e| std::cmp::Reverse(e.discount));
+        Ok(eligible)
     }
 
     async fn settle_redemption(

@@ -8,8 +8,13 @@
 //! These tests need a REAL PostgreSQL with PostGIS — the invariants under test
 //! (row locking, partial unique indexes, CHECK constraints, the per-rider
 //! trigger) are enforced by the database, so a mock would test nothing that
-//! matters. Point `TEST_DATABASE_URL` at a throwaway database; every test runs
-//! against its own schema-scoped fixtures and cleans up after itself.
+//! matters. Point `TEST_DATABASE_URL` at a throwaway database.
+//!
+//! Every fixture below is uniquely keyed, and tests run concurrently against
+//! ONE shared database that also persists between runs. So a test must only
+//! assert about rows it created itself: anything phrased as "the best campaign"
+//! or "how many campaigns exist" will be answered by whatever another test —
+//! or a previous run — happened to leave behind. Filter to your own ids.
 
 use std::sync::Arc;
 
