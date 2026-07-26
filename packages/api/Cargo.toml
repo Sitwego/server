@@ -79,6 +79,9 @@ tracing-test = "0.2.5"
 # feature is unified into sea-orm only for api test builds, not the binary.
 sea-orm = { workspace = true, features = ["mock"] }
 wiremock = "0.6"
+# Property tests for the promotion discount rules: the D8/D2 invariants must
+# hold for every fare and rule configuration, not just the cases we thought of.
+proptest = "1.5"
 
 [features]
 default = ["reqwest", "reqwest-multipart", "reqwest-middleware", "reqwest-json"]

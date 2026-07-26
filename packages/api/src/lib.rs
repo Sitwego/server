@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod middleware;
 pub mod migrations;
 pub mod notif;
+pub mod promotions;
 pub mod request;
 pub mod simd_json;
 pub mod tracking;
