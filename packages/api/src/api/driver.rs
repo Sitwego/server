@@ -78,7 +78,11 @@ pub async fn confirm_collected_cash(
     // check if ride exists
     let ride = ctx.db.ride_exist(&ride_id).await?;
     if let Some(r) = ride {
-        let fare: Decimal = r.fare.unwrap_or(Decimal::default());
+        // INVARIANT D1: driver_fare(), never `fare`. On a discounted ride
+        // `fare` is what the RIDER pays; using it here would make the driver
+        // absorb the marketing spend, which is exactly what the zero-commission
+        // promise forbids.
+        let fare: Decimal = r.driver_fare().unwrap_or(Decimal::default());
         let amount =
             round_to_nearest_ten::<f64>(fare.try_into().unwrap_or(0.0));
         let dr_e_mdl = driver_earning::Model {

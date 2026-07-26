@@ -160,9 +160,12 @@ fn strict_mode_errors_on_undeclared_variable() {
 
 #[test]
 fn otp_system_email_renders() {
-    let out = OtpEmail { code: "482913".into(), expiry_minutes: 10 }
-        .render_email()
-        .unwrap();
+    let out = OtpEmail {
+        code: "482913".into(),
+        expiry_minutes: 10,
+    }
+    .render_email()
+    .unwrap();
     assert_eq!(out.subject, OtpEmail::SUBJECT);
     assert!(out.html.contains("482913"));
     assert!(out.html.contains("10 minutes"));

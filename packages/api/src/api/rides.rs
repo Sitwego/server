@@ -2055,6 +2055,65 @@ pub async fn end_ride(
             )
             .await
             .map_err(|err| AppError::InternalError(err.to_string()))?;
+
+        // Settle any discount before anything reads the fare. This splits
+        // `ride.fare` into what the rider pays and what the driver earns, and
+        // books the difference as a credit against the driver's subscription.
+        // Idempotent, so an app retry of end_ride cannot credit twice.
+        //
+        // Best-effort: a settlement failure must not block the driver from
+        // ending a completed trip. The reaper retries, and until it succeeds
+        // the ride simply stays at full price — which errs toward the driver,
+        // never against them.
+        let settlement = if ctx.config.promotions_enabled {
+            match ctx
+                .db
+                .settle_redemption(
+                    &ride_id.0,
+                    ctx.config.promotion_variance_tolerance_percent,
+                )
+                .await
+            {
+                Ok(settlement) => settlement,
+                Err(err) => {
+                    tracing::error!(
+                        tag = "promotion_settlement",
+                        ride_id = %ride_id.0,
+                        error = ?err,
+                        "Failed to settle promotion; reaper will retry"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(settlement) = &settlement {
+            tracing::info!(
+                tag = "promotion_settled",
+                ride_id = %ride_id.0,
+                promotion_id = %settlement.promotion_id,
+                redemption_id = %settlement.redemption_id,
+                original_fare = settlement.original_fare,
+                final_fare = settlement.final_fare,
+                discount = settlement.discount,
+                variance_clamped = settlement.variance_clamped,
+                "Promotion settled"
+            );
+            if settlement.variance_clamped {
+                // The fare moved further after booking than the tolerance
+                // allows. Worth looking at: it is either a genuine long detour
+                // or a fare bug, and the second kind drains campaign budgets.
+                tracing::warn!(
+                    tag = "promotion_variance_clamped",
+                    ride_id = %ride_id.0,
+                    promotion_id = %settlement.promotion_id,
+                    "Discount clamped to reserved estimate after fare moved"
+                );
+            }
+        }
+
         // increment the stats.total_rides
         ctx.db
             .update_driver_stats_total_rides(driver_id.to_owned(), &1)
@@ -2124,9 +2183,30 @@ pub async fn end_ride(
                     },
                     distance_km: ride.traveled_distance,
                     duration_seconds: 0, //TODO: calculate duration
-                    final_fare: ride
-                        .fare
-                        .map(|f| f.to_f64().unwrap_or(0.0))
+                    // `ride` was loaded BEFORE settlement rewrote the fare
+                    // columns, so take the split from the settlement result
+                    // when there was one. Rider sees final, driver sees
+                    // original — the notification service fans this out to
+                    // both apps, so both numbers have to travel with it.
+                    final_fare: settlement
+                        .as_ref()
+                        .map(|s| s.final_fare as f64)
+                        .unwrap_or_else(|| {
+                            ride.fare
+                                .map(|f| f.to_f64().unwrap_or(0.0))
+                                .unwrap_or(0.0)
+                        }),
+                    original_fare: settlement
+                        .as_ref()
+                        .map(|s| s.original_fare as f64)
+                        .unwrap_or_else(|| {
+                            ride.fare
+                                .map(|f| f.to_f64().unwrap_or(0.0))
+                                .unwrap_or(0.0)
+                        }),
+                    discount_amount: settlement
+                        .as_ref()
+                        .map(|s| s.discount as f64)
                         .unwrap_or(0.0),
                     rider_rating: None,
                     driver_rating: None,

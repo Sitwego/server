@@ -17,11 +17,13 @@ use sea_orm::{
 use utils::{Result, gen_strings::ulid_string};
 
 use crate::promotions::eligibility::{self, RideContext, RiderFacts};
-use crate::promotions::rules::RejectionReason;
+use crate::promotions::rules::{RejectionReason, compute_discount};
+use crate::schemas::platform_funded_credits::{self, CreditSettlementState};
 use crate::schemas::promotion_redemptions::{
     self, RedemptionState, ReleaseReason,
 };
 use crate::schemas::promotions::{self, PromotionStatus};
+use crate::schemas::ride;
 
 /// Everything needed to reserve a discount for a specific booking.
 #[derive(Debug, Clone)]
@@ -179,6 +181,33 @@ pub trait PromotionQueries {
     ) -> impl std::future::Future<
         Output = Result<Option<promotion_redemptions::Model>, AppError>,
     > + Send;
+
+    /// Settle a completed ride's discount: reprice against the actual fare,
+    /// split `ride.fare` into original/final, and book the platform's share as
+    /// a credit to the driver.
+    ///
+    /// Idempotent — settlement is retried by the reaper and by app retries of
+    /// `end_ride`, and a second call must not credit the driver twice.
+    fn settle_redemption(
+        &self,
+        ride_id: &str,
+        variance_tolerance_percent: i64,
+    ) -> impl std::future::Future<Output = Result<Option<Settlement>, AppError>> + Send;
+}
+
+/// The result of settling one discounted ride.
+#[derive(Debug, Clone)]
+pub struct Settlement {
+    pub redemption_id: String,
+    pub promotion_id: String,
+    /// What the driver earns — the full, pre-discount fare (D1).
+    pub original_fare: i64,
+    /// What the rider is charged.
+    pub final_fare: i64,
+    pub discount: i64,
+    /// True when the discount was clamped back to the reserved estimate
+    /// because the fare moved further than the variance tolerance allows.
+    pub variance_clamped: bool,
 }
 
 impl PromotionQueries for Database {
@@ -296,6 +325,20 @@ impl PromotionQueries for Database {
                 }
             }
             .await;
+            (tx, result)
+        })
+        .await
+    }
+
+    async fn settle_redemption(
+        &self,
+        ride_id: &str,
+        variance_tolerance_percent: i64,
+    ) -> Result<Option<Settlement>, AppError> {
+        let ride_id = ride_id.to_string();
+        read_committed(self, |tx| async move {
+            let result =
+                settle_in_txn(&tx, &ride_id, variance_tolerance_percent).await;
             (tx, result)
         })
         .await
@@ -419,6 +462,247 @@ async fn reserve_in_txn(
         promotion_id: promo.id,
         discount,
         discounted_fare: request.ride.estimated_fare - discount,
+    }))
+}
+
+/// The settlement transaction body.
+///
+/// This is where the platform actually spends money, and where D1 and D2 are
+/// established for the ride:
+///
+///   driver earns  original_fare   (unchanged by the discount)
+///   rider pays    final_fare
+///   platform owes original_fare - final_fare
+///
+/// Returns `None` when there is nothing to do — no reservation on this ride,
+/// or one that is already settled.
+async fn settle_in_txn(
+    tx: &DatabaseTransaction,
+    ride_id: &str,
+    variance_tolerance_percent: i64,
+) -> Result<Option<Settlement>, AppError> {
+    // Only a still-reserved redemption is settleable. An already-`applied` row
+    // returns None here, which is what makes a retried end_ride a no-op rather
+    // than a second credit.
+    let redemption = promotion_redemptions::Entity::find()
+        .filter(promotion_redemptions::Column::RideId.eq(ride_id))
+        .filter(
+            promotion_redemptions::Column::State.eq(RedemptionState::Reserved),
+        )
+        .one(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(redemption) = redemption else {
+        return Ok(None);
+    };
+
+    // Lock the campaign before touching its counters, exactly as reservation
+    // does, so the budget adjustment cannot race a concurrent booking.
+    let promo = promotions::Entity::find_by_id(&redemption.promotion_id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(promo) = promo else {
+        return Ok(None);
+    };
+
+    let ride = ride::Entity::find_by_id(ride_id)
+        .one(tx)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(ride) = ride else {
+        // The ride row is created at trip start, so a completed ride always
+        // has one. If it somehow doesn't, leave the reservation alone for the
+        // reaper rather than guessing at a fare.
+        return Ok(None);
+    };
+
+    // `ride.fare` still holds the full fare: nothing before settlement writes a
+    // discount to it. Whatever it says now — including any mid-trip detour or
+    // waiting charge added since booking — is what the driver earns.
+    let original_fare = ride
+        .fare
+        .and_then(|f| f.trunc().to_string().parse::<i64>().ok())
+        .unwrap_or(0);
+
+    if original_fare <= 0 {
+        return Ok(None);
+    }
+
+    // Reprice against the ACTUAL fare through the same pure function that
+    // priced the estimate, so a fare that moved is honoured rather than
+    // silently applying a stale number.
+    let recomputed = compute_discount(&promo.rules(), original_fare);
+
+    // Variance guard: a fare anomaly (a runaway detour, a bad meter reading)
+    // must not be able to drain a campaign budget through a single ride. Past
+    // the tolerance the discount falls back to what was actually reserved.
+    let ceiling = redemption
+        .estimated_discount
+        .saturating_mul(100 + variance_tolerance_percent.max(0))
+        / 100;
+    let variance_clamped = recomputed > ceiling;
+    let final_discount = if variance_clamped {
+        redemption.estimated_discount
+    } else {
+        recomputed
+    };
+    // Never more than the fare, whatever the guard decided (D8).
+    let final_discount = final_discount.clamp(0, original_fare);
+    let final_fare = original_fare - final_discount;
+
+    // Move the campaign's budget by the DIFFERENCE between what was held and
+    // what was actually spent, so the counter keeps matching the rows.
+    let adjustment = final_discount - redemption.estimated_discount;
+    let new_spent = (promo.budget_spent + adjustment).max(0);
+    promotions::Entity::update(promotions::ActiveModel {
+        id: ActiveValue::Unchanged(promo.id.clone()),
+        budget_spent: ActiveValue::Set(new_spent),
+        updated_at: ActiveValue::Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    })
+    .exec(tx)
+    .await
+    .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    // Split the fare on the ride row. `fare` becomes what the rider pays;
+    // `original_fare` preserves what the driver earns. Every driver-facing
+    // read goes through ride::Model::driver_fare() — that is D1.
+    //
+    // Note what is deliberately NOT touched: `ride_requests.fare`. That column
+    // holds the agreed, full-price fare and several driver-facing surfaces read
+    // it (get_accepted_ride_by_driver among them). Writing a discounted amount
+    // there would quietly break D1 in a place this module cannot see, so
+    // settlement confines itself to the `ride` row.
+    tx.execute(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        UPDATE ride
+           SET original_fare = $2,
+               discount_amount = $3,
+               fare = $4,
+               promotion_id = $5,
+               updated_at = NOW()
+         WHERE id = $1
+        "#,
+        vec![
+            Value::String(Some(Box::new(ride_id.to_string()))),
+            Value::BigInt(Some(original_fare)),
+            Value::BigInt(Some(final_discount)),
+            Value::BigInt(Some(final_fare)),
+            Value::String(Some(Box::new(promo.id.clone()))),
+        ],
+    ))
+    .await
+    .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    // Book the platform's share as a credit owed to the driver, and discharge
+    // it against their subscription balance. A zero discount produces no
+    // ledger row — there is nothing owed.
+    if final_discount > 0 {
+        let credit = platform_funded_credits::ActiveModel {
+            id: ActiveValue::Set(ulid_string()),
+            ride_id: ActiveValue::Set(ride_id.to_string()),
+            driver_id: ActiveValue::Set(ride.driver_id.clone()),
+            promotion_id: ActiveValue::Set(promo.id.clone()),
+            redemption_id: ActiveValue::Set(redemption.id.clone()),
+            amount: ActiveValue::Set(final_discount),
+            settlement_state: ActiveValue::Set(
+                CreditSettlementState::AppliedToSubscription,
+            ),
+            settled_invoice_id: ActiveValue::Set(None),
+            created_at: ActiveValue::Set(Utc::now().fixed_offset()),
+            settled_at: ActiveValue::Set(Some(Utc::now().fixed_offset())),
+        };
+
+        // The UNIQUE on ride_id makes this the idempotency anchor of last
+        // resort: even if the state guard above were somehow bypassed, the
+        // driver cannot be credited twice for one ride.
+        platform_funded_credits::Entity::insert(credit)
+            .exec(tx)
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+        // Reduce what the driver owes us by what we owe them. amount_due is
+        // allowed to go negative — that is a carry-forward credit, and the
+        // nightly accrual bills on top of it naturally. Drivers with no
+        // subscription row simply have nothing to offset; the ledger row above
+        // still records the debt.
+        let applied = tx
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                r#"
+                UPDATE subscriptions
+                   SET amount_due = COALESCE(amount_due, 0) - $2,
+                       updated_at = NOW()
+                 WHERE driver_id = $1
+                "#,
+                vec![
+                    Value::String(Some(Box::new(ride.driver_id.clone()))),
+                    Value::BigInt(Some(final_discount)),
+                ],
+            ))
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+        if applied.rows_affected() == 0 {
+            // Leave the credit recorded but mark it as still owed, so
+            // reconciliation can find drivers who need manual settlement.
+            platform_funded_credits::Entity::update_many()
+                .col_expr(
+                    platform_funded_credits::Column::SettlementState,
+                    sea_orm::sea_query::Expr::cust(
+                        "'pending'::credit_settlement_state",
+                    ),
+                )
+                .filter(platform_funded_credits::Column::RideId.eq(ride_id))
+                .exec(tx)
+                .await
+                .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+        }
+    }
+
+    // Finally flip the redemption. Guarded on `reserved` so two concurrent
+    // settlements resolve to exactly one.
+    let flipped = tx
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE promotion_redemptions
+               SET state = 'applied'::redemption_state,
+                   final_discount = $2,
+                   original_fare = $3,
+                   final_fare = $4,
+                   resolved_at = NOW()
+             WHERE id = $1
+               AND state = 'reserved'::redemption_state
+            "#,
+            vec![
+                Value::String(Some(Box::new(redemption.id.clone()))),
+                Value::BigInt(Some(final_discount)),
+                Value::BigInt(Some(original_fare)),
+                Value::BigInt(Some(final_fare)),
+            ],
+        ))
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    if flipped.rows_affected() == 0 {
+        // Another settlement won the race; roll this one back wholesale.
+        return Err(AppError::LockContention);
+    }
+
+    Ok(Some(Settlement {
+        redemption_id: redemption.id,
+        promotion_id: promo.id,
+        original_fare,
+        final_fare,
+        discount: final_discount,
+        variance_clamped,
     }))
 }
 

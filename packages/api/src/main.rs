@@ -227,6 +227,11 @@ pub(crate) async fn update_subscriptions(
         .unwrap();
 
     scheduler.add(job).await?;
+
+    // Promotion reservation reaper — shares this scheduler rather than
+    // spawning a second one. No-op unless promotions are enabled.
+    api::jobs::promotion_reaper::schedule(&scheduler, ctx).await?;
+
     scheduler.start().await?;
 
     Ok(scheduler)
