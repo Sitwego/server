@@ -172,7 +172,7 @@
         "header": [],
         "body": {
           "mode": "raw",
-          "raw": "{\r\n     \"from\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.269874566297909,\r\n            \"lon\": 36.60392144129637\r\n        }\r\n    },\r\n    \"to\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.2844653831469248,\r\n            \"lon\": 36.622000257119645\r\n        }\r\n    },\r\n    \"dx\": 200.0,\r\n    \"fare\": 460,\r\n    \"radius\": 2000.0,\r\n    \"vehicle_type\": [\r\n        \"Swift\"\r\n    ]\r\n}",
+          "raw": "{\r\n     \"from\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.269874566297909,\r\n            \"lon\": 36.60392144129637\r\n        }\r\n    },\r\n    \"to\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.2844653831469248,\r\n            \"lon\": 36.622000257119645\r\n        }\r\n    },\r\n    \"dx\": 200.0,\r\n    \"fare\": 460,\r\n    \"duration\": 10,\r\n    \"radius\": 2000.0,\r\n    \"vehicle_type\": [\r\n        \"Swift\"\r\n    ]\r\n}",
           "options": {
             "raw": {
               "language": "json"
