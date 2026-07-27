@@ -2,7 +2,7 @@
 //!
 //! Served on the private listener behind `X-Internal-Token` like the rest of
 //! the admin plane (see the parent module). The BFF authenticates the human
-//! admin; it forwards their identity in `X-Admin-Actor`, which is what lands in
+//! admin; it forwards their identity in `X-Acting-Admin`, which is what lands in
 //! `promotions.created_by` and every audit row. Without that header the core
 //! could record only "the BFF did it", which is useless for answering who
 //! paused a live campaign.
@@ -43,22 +43,11 @@ pub fn routes() -> Router {
         .route("/admin/redemptions/{id}/reverse", post(reverse_redemption))
 }
 
-/// Identity of the human admin, forwarded by the BFF. Required on every
-/// mutation: an audit trail that cannot name the actor is not an audit trail.
-fn actor(headers: &HeaderMap) -> Result<String, AppError> {
-    headers
-        .get("x-admin-actor")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|actor| !actor.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            AppError::ValidationError(
-                "X-Admin-Actor header is required for admin mutations"
-                    .to_string(),
-            )
-        })
-}
+/// Identity of the human admin, forwarded by the BFF in `x-acting-admin`.
+/// Required on every mutation: an audit trail that cannot name the actor is not
+/// an audit trail. Shared with the rest of the admin plane so there is exactly
+/// one header name the BFF has to set.
+use super::acting_admin as actor;
 
 async fn create_promotion(
     headers: HeaderMap,

@@ -6,7 +6,7 @@
 -- "who paused this campaign / who reversed this redemption" from its own data —
 -- the BFF is a separate service with a separate database.
 --
--- The actor is the id the BFF forwards in `X-Admin-Actor`; it is stored as free
+-- The actor is the id the BFF forwards in `X-Acting-Admin`; it is stored as free
 -- text (not an FK) because admin users live in the BFF, not here.
 
 CREATE TABLE promotions_audit (

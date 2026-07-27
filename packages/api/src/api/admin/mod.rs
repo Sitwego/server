@@ -371,7 +371,7 @@ fn parse_kind(kind: &str) -> Result<DocKind, AppError> {
 
 /// Read the acting admin's id from the `x-acting-admin` header the BFF sets.
 /// The BFF has already authenticated the human; we only record who acted.
-fn acting_admin(headers: &HeaderMap) -> Result<String, AppError> {
+pub(crate) fn acting_admin(headers: &HeaderMap) -> Result<String, AppError> {
     headers
         .get("x-acting-admin")
         .and_then(|v| v.to_str().ok())

@@ -3,7 +3,7 @@
 //! The admin BFF authenticates the human and keeps its own log, but that is a
 //! separate service with a separate database; the core must be able to answer
 //! "who paused this campaign" from its own data. The actor is whatever id the
-//! BFF forwards in `X-Admin-Actor`.
+//! BFF forwards in `X-Acting-Admin`.
 
 use sea_orm::{Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};

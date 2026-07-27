@@ -6,7 +6,7 @@ different auth and different trust models:
 | Collection | Listener | Auth | Who uses it |
 |---|---|---|---|
 | `promotions-rider.postman_collection.json` | public API (`PORT`, dev `:8000`) | rider bearer token | the rider app |
-| `promotions-admin.postman_collection.json` | private admin plane (`ADMIN_PORT`, default `:8081`) | `X-Internal-Token` + `X-Admin-Actor` | the admin BFF |
+| `promotions-admin.postman_collection.json` | private admin plane (`ADMIN_PORT`, default `:8081`) | `X-Internal-Token` + `X-Acting-Admin` | the admin BFF |
 
 The admin plane is bound to a private interface and is never reachable from the
 internet. It does not even start unless `ADMIN_INTERNAL_TOKEN` is set. Merging
@@ -35,7 +35,7 @@ stage campaigns before turning riders on.
 **Rider:** `base_url`, `customer_token` (a logged-in rider's JWT).
 Everything else is harvested by the test scripts as you go.
 
-**Admin:** `admin_url`, `internal_token`, and `admin_actor` — set the last one
+**Admin:** `admin_url`, `internal_token`, and `acting_admin` — set the last one
 to your own id. It is required on every mutation and is what lands in
 `promotions.created_by` and every `promotions_audit` row. An audit trail that
 can only say "the BFF did it" answers nothing.

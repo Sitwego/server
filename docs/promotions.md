@@ -67,7 +67,7 @@ Other settings:
 ## Running a campaign
 
 All admin calls go to the **private admin plane** (not the public API), with
-`X-Internal-Token` and `X-Admin-Actor: <your-id>`. The actor header is required
+`X-Internal-Token` and `X-Acting-Admin: <your-id>`. The actor header is required
 on every mutation — it is what makes the audit trail able to name a person.
 
 ### Create (always lands as `draft`)
