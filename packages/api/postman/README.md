@@ -6,7 +6,7 @@ different auth and different trust models:
 | Collection | Listener | Auth | Who uses it |
 |---|---|---|---|
 | `promotions-rider.postman_collection.json` | public API (`PORT`, dev `:8000`) | rider bearer token | the rider app |
-| `promotions-admin.postman_collection.json` | private admin plane (`ADMIN_PORT`, default `:8081`) | `X-Internal-Token` + `X-Acting-Admin` | the admin BFF |
+| `promotions-admin.postman_collection.json` | private admin plane (`ADMIN_PORT`, default `:8091`) | `X-Internal-Token` + `X-Acting-Admin` | the admin BFF |
 
 The admin plane is bound to a private interface and is never reachable from the
 internet. It does not even start unless `ADMIN_INTERNAL_TOKEN` is set. Merging

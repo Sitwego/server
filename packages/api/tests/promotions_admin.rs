@@ -20,7 +20,18 @@ use api::schemas::promotions_audit;
 use common::{connect, seed_rider};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
-const ACTOR: &str = "admin-jane";
+/// A REAL admin id shape: admin users live in the BFF's Supabase, so this is a
+/// 36-char UUID, not one of our 26-char ULIDs.
+///
+/// This is not incidental detail. These tests originally used `"admin-jane"`,
+/// which fit the old VARCHAR(26) `created_by` column and so passed happily
+/// while every create from the actual dashboard failed with `value too long
+/// for type character varying(26)`. A fixture that is shorter than production
+/// data tests nothing about width.
+const ACTOR: &str = "980a2509-38f7-40a9-9b9c-795379474be4";
+/// Two more admins, for asserting the audit trail names the right one.
+const ACTOR_EDITOR: &str = "1c8f4d2e-77b1-42aa-8c3d-0e5b6a9f1122";
+const ACTOR_ACTIVATOR: &str = "3f7a1b90-5c62-4d18-9e04-b8d2c6e73a55";
 const PICKUP: (f64, f64) = (-1.286389, 36.817223);
 
 fn new_campaign() -> CreatePromotion {
@@ -329,13 +340,17 @@ async fn every_mutation_is_audited_with_its_actor() {
             name: Some("Edited".to_string()),
             ..Default::default()
         },
-        "admin-bob",
+        ACTOR_EDITOR,
     )
     .await
     .expect("update");
-    db.set_promotion_status(&created.id, PromotionStatus::Active, "admin-sue")
-        .await
-        .expect("activate");
+    db.set_promotion_status(
+        &created.id,
+        PromotionStatus::Active,
+        ACTOR_ACTIVATOR,
+    )
+    .await
+    .expect("activate");
 
     let audit = promotions_audit::Entity::find()
         .filter(promotions_audit::Column::PromotionId.eq(created.id.clone()))
@@ -354,7 +369,7 @@ async fn every_mutation_is_audited_with_its_actor() {
         .iter()
         .find(|a| a.action == "promotion.activate")
         .expect("activation audited");
-    assert_eq!(activation.actor, "admin-sue");
+    assert_eq!(activation.actor, ACTOR_ACTIVATOR);
     assert!(activation.before_state.is_some(), "before-state recorded");
     assert!(activation.after_state.is_some(), "after-state recorded");
 

@@ -60,6 +60,7 @@ pub struct Config {
     /// always wins.
     #[serde(default)]
     pub admin_bind_addr: Option<String>,
+    /// Defaults to 8091 — see [`default_admin_port`] for why it is not 8081.
     #[serde(default = "default_admin_port")]
     pub admin_port: u16,
     #[serde(default)]
@@ -120,8 +121,11 @@ fn default_email_from() -> String {
     "Sit We Go <no-reply@sitwego.com>".to_string()
 }
 
+/// 8091, deliberately NOT 8081: React Native's Metro bundler claims 8081 by
+/// default, so a developer running the rider or driver app alongside the core
+/// would have the two silently fight over the port.
 fn default_admin_port() -> u16 {
-    8081
+    8091
 }
 
 fn default_referral_reward_type() -> String {

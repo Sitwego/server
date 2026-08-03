@@ -64,7 +64,11 @@ pub struct Model {
     /// v1 is single-promotion-per-ride; a DB CHECK pins this to `false`.
     pub stackable: bool,
     pub channel: PromotionChannel,
-    #[sea_orm(column_type = "String(StringLen::N(26))")]
+    /// The acting admin from `X-Acting-Admin`. NOT one of our ULIDs — admin
+    /// users live in the BFF's Supabase, so this is a 36-char UUID. Text, like
+    /// `promotions_audit.actor`, so a future identity provider with longer ids
+    /// doesn't need another migration.
+    #[sea_orm(column_type = "Text")]
     pub created_by: String,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
