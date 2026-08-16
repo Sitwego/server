@@ -8,7 +8,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
+  # `-Z threads=8` is the parallel rustc front end and requires the nightly
+  # pinned in rust-toolchain.toml, which setup-rust-toolchain honours.
+  #
+  # It has to be repeated here rather than inherited from .cargo/config.toml:
+  # RUSTFLAGS as an env var *replaces* `build.rustflags`, it does not append to
+  # it, so setting only `-D warnings` would silently drop the flag.
+  RUSTFLAGS: "-D warnings -Z threads=8"
 
 jobs:
   lint-and-build:
