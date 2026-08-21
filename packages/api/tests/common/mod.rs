@@ -493,6 +493,24 @@ pub async fn seed_identity_document(
     subtype: &str,
     with_back: bool,
 ) -> i64 {
+    seed_identity_document_with_number(
+        db, driver_id, subtype, with_back, "12345678",
+    )
+    .await
+}
+
+/// As [`seed_identity_document`], but with the ID number spelled out.
+///
+/// The identity-uniqueness tests need to control the number itself — that is
+/// the thing under test — while every other caller only needs *an* identity
+/// document and should not have to care.
+pub async fn seed_identity_document_with_number(
+    db: &Database,
+    driver_id: &str,
+    subtype: &str,
+    with_back: bool,
+    id_number: &str,
+) -> i64 {
     let front = format!("front-{}", ulid_string());
     let back = if with_back {
         format!("back-{}", ulid_string())
@@ -508,11 +526,17 @@ pub async fn seed_identity_document(
                 (driver_id, id_number, document_subtype, file_id_front,
                  front_nonce, front_encrypted_key, back_nonce,
                  back_encrypted_key, file_id_back, is_active)
-            VALUES ($1, '12345678', $2, $3, '\x00'::bytea, '\x00'::bytea,
+            VALUES ($1, $5, $2, $3, '\x00'::bytea, '\x00'::bytea,
                     '\x00'::bytea, '\x00'::bytea, $4, TRUE)
             RETURNING id
             "#,
-            vec![driver_id.into(), subtype.into(), front.into(), back.into()],
+            vec![
+                driver_id.into(),
+                subtype.into(),
+                front.into(),
+                back.into(),
+                id_number.into(),
+            ],
         ))
         .await
         .expect("seed identity document")

@@ -1,0 +1,49 @@
+-- no-transaction
+-- ^^ MUST be the first line of the file, byte for byte. sqlx tests for it with
+-- a literal starts_with (sqlx-core/src/migrate/source.rs), and only then does
+-- the Postgres driver run the file outside a transaction, which is what
+-- CREATE INDEX CONCURRENTLY requires.
+--
+-- THIS FILE HOLDS EXACTLY ONE STATEMENT, AND MUST CONTINUE TO.
+--
+-- The runner hands the whole file to conn.execute(&str), which is the simple
+-- query protocol. Postgres wraps MULTIPLE statements sent that way in an
+-- implicit transaction block -- and CREATE INDEX CONCURRENTLY refuses to run
+-- inside one. A single statement gets no such wrapper. Adding a second
+-- statement here (even a harmless DROP) breaks the migration. The passport
+-- index is a separate file for exactly this reason.
+--
+-- This is the constraint that makes Stage 0 real. Everything else is
+-- bookkeeping: application-level "is this ID taken" checks race, and two
+-- admins approving two accounts in the same second is precisely when the
+-- check matters. An index does not race.
+--
+-- Partial on IS NOT NULL, which is what keeps the rule fair: the column is
+-- written only when an identity document is APPROVED, so a rejected or
+-- abandoned application never reserves an ID number and never blocks a later
+-- legitimate one.
+--
+-- IF THIS MIGRATION FAILS
+--
+-- It means duplicates already exist and the census in the Stage 0 plan was
+-- skipped. The API will not boot. Recovery:
+--
+--   1. A failed CREATE INDEX CONCURRENTLY leaves an INVALID index behind:
+--        SELECT indexrelid::regclass, indisvalid FROM pg_index
+--         WHERE indexrelid::regclass::text = 'driver_national_id_canonical_uniq';
+--      Drop it:  DROP INDEX driver_national_id_canonical_uniq;
+--   2. Find and resolve the collisions by hand:
+--        SELECT national_id_canonical, count(*), array_agg(id)
+--          FROM driver WHERE national_id_canonical IS NOT NULL
+--         GROUP BY national_id_canonical HAVING count(*) > 1;
+--   3. Redeploy. The migration re-runs by itself -- its row is only written to
+--      _sqlx_migrations on success.
+--
+-- Deliberately NOT `IF NOT EXISTS`. On a re-run after a failure that would skip
+-- the create, leave the INVALID index in place, and record the migration as
+-- applied -- an index that looks present and enforces nothing. A loud failure
+-- is the correct behaviour for a fraud control.
+
+CREATE UNIQUE INDEX CONCURRENTLY driver_national_id_canonical_uniq
+    ON driver (national_id_canonical)
+ WHERE national_id_canonical IS NOT NULL;

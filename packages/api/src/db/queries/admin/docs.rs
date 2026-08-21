@@ -9,17 +9,18 @@
 
 use db_store::Database;
 use redis_store::r_types::AppError;
-use sea_orm::FromQueryResult;
 use sea_orm::{
     ActiveValue, ColumnTrait, IntoActiveModel, Iterable, PaginatorTrait,
     QueryFilter, QuerySelect, entity::prelude::*,
 };
+use sea_orm::{DbErr, FromQueryResult, RuntimeErr};
 use serde::Serialize;
 use utils::Result;
 
 use crate::queries::doc_status::{
     self, DerivedDocStatus, DocVersion, Replacement,
 };
+use crate::queries::identity_uniqueness::{self, IdentityCollision};
 use crate::schemas::docs::{
     self, DocRequirement, DocumentRejectReason, DocumentReviewStatus,
     DriverDocumentType, VehicleClass,
@@ -233,6 +234,82 @@ impl ReviewFields {
             legacy_reason: Some(legacy),
         })
     }
+}
+
+/// How many times a review may be replayed after Postgres aborts it for
+/// serialization. Four attempts over ~150ms of backoff: enough to ride out
+/// contention between two admins, short enough that a genuinely wedged request
+/// still fails inside the client's patience.
+const REVIEW_RETRIES: u32 = 4;
+
+/// Whether Postgres aborted this transaction because it could not order it
+/// against a concurrent one (SQLSTATE `40001`).
+///
+/// Matched on the SQLSTATE, not on the message. `db_store::is_serialization_err`
+/// greps for the substring "serialization" and inspects only `DbErr::Exec`,
+/// which misses this entirely: the message Postgres actually sends reads "could
+/// not serialize access due to read/write dependencies among transactions", and
+/// it arrives as `DbErr::Query`.
+fn is_serialization_failure(err: &utils::Error) -> bool {
+    let utils::Error::Database(db_err) = err else {
+        return false;
+    };
+    let (DbErr::Query(RuntimeErr::SqlxError(e))
+    | DbErr::Exec(RuntimeErr::SqlxError(e))) = db_err
+    else {
+        return false;
+    };
+    e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001")
+}
+
+/// Maps a failed `review_document` transaction to what the admin should see.
+///
+/// A duplicate identity number is not a server fault and must not surface as a
+/// 500. The transaction has already rolled back, so the document is still
+/// `PENDING` and sits in the review queue; the driver is neither rejected nor
+/// deactivated, and nothing about their login changes. Holding the document for
+/// a human to look at is the strongest thing this path is allowed to do on its
+/// own.
+async fn review_error(db: &Database, err: utils::Error) -> AppError {
+    let utils::Error::Internal(inner) = &err else {
+        return AppError::DatabaseError(err.to_string());
+    };
+    let Some(collision) = inner.downcast_ref::<IdentityCollision>() else {
+        return AppError::DatabaseError(err.to_string());
+    };
+
+    // Looked up out here rather than carried out of the transaction: the read
+    // belongs outside the SERIALIZABLE path, and the canonical number itself
+    // must not travel in an error value.
+    let details =
+        identity_uniqueness::collision_details(db, collision.doc_id).await;
+    let (subtype, claimant, holder) = match &details {
+        Some(d) => (
+            d.subtype.as_str(),
+            d.claimant_id.as_str(),
+            d.holder_id.as_deref().unwrap_or("unresolved"),
+        ),
+        None => ("identity document", "unresolved", "unresolved"),
+    };
+
+    // Both driver ids, because resolving one of these means looking at two
+    // accounts and the admin plane does not otherwise record which account the
+    // approval collided with. The number itself is never logged.
+    tracing::warn!(
+        "tag=identity_collision doc_id={} subtype={subtype} \
+         claimant_id={claimant} holder_id={holder}",
+        collision.doc_id,
+    );
+
+    // Named to the admin, who has to resolve it. The driver is told nothing --
+    // they see a document that is still under review, which is exactly what it
+    // is. A message naming the signal would tell someone probing the rule which
+    // field to change.
+    AppError::Conflict(format!(
+        "this {} is already approved on another driver account; review both \
+         accounts by hand before approving either",
+        subtype.replace('_', " ")
+    ))
 }
 
 pub trait AdminDocuments {
@@ -468,97 +545,151 @@ impl AdminDocuments for Database {
         let review = ReviewFields::new(status, reason_code, reason_note)?;
         let reviewed_by = reviewed_by.to_owned();
 
-        let applied = self
-            .transaction(move |tx| {
-                // The closure is `Fn` (re-run on serialization retry), so clone
-                // the owned values per-invocation instead of moving the
-                // captures out.
-                let review = review.clone();
-                let reviewed_by = reviewed_by.clone();
-                Box::pin(async move {
-                    let now: DateTimeWithTimeZone = chrono::Utc::now().into();
+        // SERIALIZABLE puts the retry obligation on the caller: Postgres aborts
+        // one of two transactions whose reads and writes it cannot order, and
+        // the loser is expected to try again. `Database::transaction` looks like
+        // it does this but does not -- `retry_on_serialization_error` always
+        // returns false, and it only inspects commit-time errors anyway, never
+        // one raised by a statement inside the closure.
+        //
+        // This matters here specifically because approving an identity document
+        // now writes `driver` as well, and the read side of that write takes
+        // predicate locks. Two admins approving two UNRELATED drivers can
+        // collide on them, which without a retry would surface as a 500 on a
+        // request that was never wrong. The transaction rolls back whole, so
+        // re-running it is safe.
+        let mut attempt = 0u32;
+        let applied = loop {
+            let review = review.clone();
+            let reviewed_by = reviewed_by.clone();
+            let outcome = self
+                .transaction(move |tx| {
+                    // The closure is `Fn` (re-run on serialization retry), so clone
+                    // the owned values per-invocation instead of moving the
+                    // captures out.
+                    let review = review.clone();
+                    let reviewed_by = reviewed_by.clone();
+                    Box::pin(async move {
+                        let now: DateTimeWithTimeZone =
+                            chrono::Utc::now().into();
 
-                    // A single conditional UPDATE, never SELECT-then-UPDATE:
-                    // the `review_status = PENDING` filter is what makes two
-                    // simultaneous reviews resolve to one winner. Reading first
-                    // and branching would let both callers observe PENDING and
-                    // both write.
-                    // Set via a typed ActiveModel rather than `col_expr`:
-                    // `Expr::value` on a DeriveActiveEnum binds a bare string
-                    // and Postgres refuses it against an enum column
-                    // ("is of type document_review_status but expression is of
-                    // type text"). The ActiveModel path carries the column type
-                    // through, so the enum cast is emitted.
-                    let rows = match kind {
-                        DocKind::Document => {
-                            docs::Entity::update_many()
-                                .set(docs::ActiveModel {
-                                    review_status: ActiveValue::Set(
-                                        review.status,
-                                    ),
-                                    reviewed_by: ActiveValue::Set(Some(
-                                        reviewed_by.clone(),
-                                    )),
-                                    reviewed_at: ActiveValue::Set(Some(now)),
-                                    reason_code: ActiveValue::Set(
-                                        review.reason_code,
-                                    ),
-                                    reason_note: ActiveValue::Set(
-                                        review.reason_note.clone(),
-                                    ),
-                                    reject_reason: ActiveValue::Set(
-                                        review.legacy_reason.clone(),
-                                    ),
-                                    updated_at: ActiveValue::Set(now),
-                                    ..Default::default()
-                                })
-                                .filter(docs::Column::Id.eq(doc_id))
-                                .filter(
-                                    docs::Column::ReviewStatus
-                                        .eq(DocumentReviewStatus::Pending),
-                                )
-                                .exec(&*tx)
-                                .await?
-                                .rows_affected
+                        // A single conditional UPDATE, never SELECT-then-UPDATE:
+                        // the `review_status = PENDING` filter is what makes two
+                        // simultaneous reviews resolve to one winner. Reading first
+                        // and branching would let both callers observe PENDING and
+                        // both write.
+                        // Set via a typed ActiveModel rather than `col_expr`:
+                        // `Expr::value` on a DeriveActiveEnum binds a bare string
+                        // and Postgres refuses it against an enum column
+                        // ("is of type document_review_status but expression is of
+                        // type text"). The ActiveModel path carries the column type
+                        // through, so the enum cast is emitted.
+                        let rows = match kind {
+                            DocKind::Document => {
+                                docs::Entity::update_many()
+                                    .set(docs::ActiveModel {
+                                        review_status: ActiveValue::Set(
+                                            review.status,
+                                        ),
+                                        reviewed_by: ActiveValue::Set(Some(
+                                            reviewed_by.clone(),
+                                        )),
+                                        reviewed_at: ActiveValue::Set(Some(
+                                            now,
+                                        )),
+                                        reason_code: ActiveValue::Set(
+                                            review.reason_code,
+                                        ),
+                                        reason_note: ActiveValue::Set(
+                                            review.reason_note.clone(),
+                                        ),
+                                        reject_reason: ActiveValue::Set(
+                                            review.legacy_reason.clone(),
+                                        ),
+                                        updated_at: ActiveValue::Set(now),
+                                        ..Default::default()
+                                    })
+                                    .filter(docs::Column::Id.eq(doc_id))
+                                    .filter(
+                                        docs::Column::ReviewStatus
+                                            .eq(DocumentReviewStatus::Pending),
+                                    )
+                                    .exec(&*tx)
+                                    .await?
+                                    .rows_affected
+                            }
+                            DocKind::Identity => {
+                                use driver_identity_documents as idd;
+                                idd::Entity::update_many()
+                                    .set(idd::ActiveModel {
+                                        review_status: ActiveValue::Set(
+                                            review.status,
+                                        ),
+                                        reviewed_by: ActiveValue::Set(Some(
+                                            reviewed_by.clone(),
+                                        )),
+                                        reviewed_at: ActiveValue::Set(Some(
+                                            now,
+                                        )),
+                                        reason_code: ActiveValue::Set(
+                                            review.reason_code,
+                                        ),
+                                        reason_note: ActiveValue::Set(
+                                            review.reason_note.clone(),
+                                        ),
+                                        reject_reason: ActiveValue::Set(
+                                            review.legacy_reason.clone(),
+                                        ),
+                                        updated_at: ActiveValue::Set(now),
+                                        ..Default::default()
+                                    })
+                                    .filter(idd::Column::Id.eq(doc_id))
+                                    .filter(
+                                        idd::Column::ReviewStatus
+                                            .eq(DocumentReviewStatus::Pending),
+                                    )
+                                    .exec(&*tx)
+                                    .await?
+                                    .rows_affected
+                            }
+                        };
+
+                        // Stage 0 of DEVICE_IDENTITY. Claiming the ID number is
+                        // part of approving the document, not a follow-up: inside
+                        // this transaction a collision rolls the approval back and
+                        // leaves the row PENDING, which is the whole outcome we
+                        // want. Done afterwards, an approval could stand with no
+                        // number claimed and the index would guard nothing.
+                        if rows == 1
+                            && kind == DocKind::Identity
+                            && review.status == DocumentReviewStatus::Approved
+                        {
+                            identity_uniqueness::claim_identity_key(
+                                &*tx, doc_id,
+                            )
+                            .await?;
                         }
-                        DocKind::Identity => {
-                            use driver_identity_documents as idd;
-                            idd::Entity::update_many()
-                                .set(idd::ActiveModel {
-                                    review_status: ActiveValue::Set(
-                                        review.status,
-                                    ),
-                                    reviewed_by: ActiveValue::Set(Some(
-                                        reviewed_by.clone(),
-                                    )),
-                                    reviewed_at: ActiveValue::Set(Some(now)),
-                                    reason_code: ActiveValue::Set(
-                                        review.reason_code,
-                                    ),
-                                    reason_note: ActiveValue::Set(
-                                        review.reason_note.clone(),
-                                    ),
-                                    reject_reason: ActiveValue::Set(
-                                        review.legacy_reason.clone(),
-                                    ),
-                                    updated_at: ActiveValue::Set(now),
-                                    ..Default::default()
-                                })
-                                .filter(idd::Column::Id.eq(doc_id))
-                                .filter(
-                                    idd::Column::ReviewStatus
-                                        .eq(DocumentReviewStatus::Pending),
-                                )
-                                .exec(&*tx)
-                                .await?
-                                .rows_affected
-                        }
-                    };
-                    Ok(rows)
+
+                        Ok(rows)
+                    })
                 })
-            })
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+                .await;
+
+            match outcome {
+                Ok(rows) => break rows,
+                Err(err)
+                    if attempt < REVIEW_RETRIES
+                        && is_serialization_failure(&err) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        10u64 << attempt,
+                    ))
+                    .await;
+                }
+                Err(err) => return Err(review_error(self, err).await),
+            }
+        };
 
         if applied == 0 {
             // Either the id is unknown or someone already decided it. Both mean
