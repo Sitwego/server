@@ -95,6 +95,62 @@ and the server picks the best auto-apply campaign the rider qualifies for. Send
 a code and you get that code or nothing — it never silently substitutes a
 different promotion for the one you asked for.
 
+**These collections cover booking a discount, not settling one.** The two
+endpoints that state a final amount live in the root
+`SitweGoAPi.postman_collection.json`:
+
+- **`driver-fare-breakdown D`** — a driver token, on a ride that driver is
+  actually on, or 401. Uses the driver's words on purpose: `collect_from_rider`
+  (cash changing hands) and `you_earn` (the full fare, unreduced by any
+  discount). It also rides along on the offer notification and the accept
+  response.
+- **`rider-fare-breakdown C`** — a rider token, same ride, same three numbers
+  relabelled: `you_pay`, `total_fare`, `discount`. It is a `From` conversion of
+  the driver's split rather than a second calculation, so run both against one
+  ride and `you_pay` must equal `collect_from_rider` exactly.
+
+Call either at cash-collection time rather than reusing what the offer or the
+booking said — adding a stop reprices the ride and moves every number.
+
+**Neither `/fare` nor `/fare/history` can answer "what is owed."** They describe
+how the fare was *computed*; settlement rewrites the ride row and never touches
+those snapshots, so their total stays the pre-discount fare no matter how the
+ride ended. `docs/promotions.md` → *What the driver sees* / *What the rider
+sees* has both contracts.
+
+## Where the platform's share ends up
+
+Into the driver's **wallet**, as money they can withdraw — not netted off their
+subscription bill, which is what an earlier version did and which paid nothing
+at all to drivers with no subscription row, suspended billing, or an active free
+trial.
+
+Three more requests in the root collection cover the far end of that:
+`wallet discounted-rides D`, `wallet withdraw D` and `wallet payouts D`.
+
+`wallet discounted-rides D` is what the driver's payout screen is built from —
+every discounted ride they drove, each marked `awaiting_payout`, `in_transit`,
+`paid_out` or `settled_off_bill`. Two things about it surprise people:
+
+- **Paid-out rides stay in the list.** So `rides.length` is not the count of
+  what is owed — `summary.awaiting_payout` is, and the summary spans the whole
+  history whatever `limit` you pass.
+- **`in_transit` is not `paid_out`.** A requested withdrawal has left the wallet
+  and has not arrived; it can still fail and be credited back.
+
+Two things to know before testing the other two:
+
+- **The withdraw body has no phone number, deliberately.** The server pays the
+  number on the driver's verified profile. There is no field to override it,
+  because a client-supplied payout number would let anyone holding a token
+  redirect the money.
+- **A 200 from withdraw is not a payment.** It means M-Pesa queued the request.
+  The wallet is debited immediately either way; a failure or timeout credits it
+  back as `payout_reversal`. Watch `wallet payouts D` for the terminal state.
+
+Withdrawals are behind their own `PAYOUTS_ENABLED` flag, separate from
+`PROMOTIONS_ENABLED` — credits can accrue long before the payout rail is live.
+
 ## What is not here
 
 Settlement has no endpoint. It happens inside `end-ride` when the driver ends

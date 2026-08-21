@@ -10,6 +10,7 @@ use tracing::{info_span, warn, warn_span};
 use crate::APIContext;
 use crate::dispatch::dispatch::DriverPoolManager;
 use crate::dispatch::state_machine::{DispatchEvent, DispatchStateMachine};
+use crate::promotions::DriverFareSplit;
 use crate::types::VehicleCategory;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -37,12 +38,19 @@ pub struct RequestDriver {
     /// direct rides. Capped at `MAX_RIDE_STOPS` at the API boundary.
     #[serde(default)]
     pub stops: Vec<RequestRideData>,
+    /// The FULL, agreed fare. A discount never reduces it — see `promotion`.
     pub fare: i32,
     pub dx: f64,
     pub duration: i32,
     pub vehicle_type: Option<Vec<VehicleCategory>>,
     pub radius: Radius,
     pub rider_profile: RiderDataInfo,
+    /// Set when a platform-funded discount was reserved for this booking, so
+    /// the offer reaching a driver can say what the rider will actually hand
+    /// over. Carried on the request rather than re-read at offer time because
+    /// `send_ride_request` already holds the reservation result.
+    #[serde(default)]
+    pub promotion: Option<DriverFareSplit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

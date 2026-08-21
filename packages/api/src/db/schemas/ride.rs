@@ -112,9 +112,9 @@ impl Model {
     /// because a rider used a promotion.
     ///
     /// On a discounted ride the rider hands over `fare` (the discounted
-    /// amount) and the difference reaches the driver as a platform-funded
-    /// credit against their subscription. `original_fare` is NULL when no
-    /// promotion applied, where `fare` is already the full amount.
+    /// amount) and the difference is paid into the driver's wallet as a
+    /// platform-funded credit, withdrawable to M-Pesa. `original_fare` is NULL
+    /// when no promotion applied, where `fare` is already the full amount.
     ///
     /// Every driver-facing surface must call this rather than reading `fare`
     /// directly; `promotions_settlement.rs` guards it.

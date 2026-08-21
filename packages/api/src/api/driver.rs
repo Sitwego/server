@@ -4,13 +4,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use chrono_tz::Africa::Nairobi;
-use num_traits::ToPrimitive;
 use redis_store::r_types::AppError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{str::FromStr, sync::Arc};
 use tracing::info;
-use utils::{Result, gen_strings::ulid_string, round_to_nearest_ten};
+use utils::{Result, gen_strings::ulid_string, round_kes_to_nearest_ten};
 
 use crate::{
     APIContext,
@@ -19,6 +18,7 @@ use crate::{
         driver_earnings::{DailyEarningsReport, DriverEarnings},
         driver_stats::DriverStatsQueries,
         ride::RideQueries,
+        ride_fare::ride_subtotal,
     },
     schemas::driver_earning,
     types::{DriverId, RideId, VehicleCategory},
@@ -78,17 +78,51 @@ pub async fn confirm_collected_cash(
     // check if ride exists
     let ride = ctx.db.ride_exist(&ride_id).await?;
     if let Some(r) = ride {
-        // INVARIANT D1: driver_fare(), never `fare`. On a discounted ride
-        // `fare` is what the RIDER pays; using it here would make the driver
-        // absorb the marketing spend, which is exactly what the zero-commission
-        // promise forbids.
-        let fare: Decimal = r.driver_fare().unwrap_or(Decimal::default());
-        let amount =
-            round_to_nearest_ten::<f64>(fare.try_into().unwrap_or(0.0));
+        // INVARIANT D1 + F3: the driver earns the whole post-surcharge
+        // subtotal, undiminished by any rider-facing discount.
+        //
+        // This used to read `driver_fare()` directly, which is D1-correct but
+        // F3-wrong: it resolves to `ride.fare` on an undiscounted ride, and
+        // `ride.fare` is the bare estimate with no surcharge in it. A driver who
+        // waited 8 minutes at the pickup was credited the fare without the
+        // waiting charge they had earned — on EVERY ride, discounted or not,
+        // because nothing outside `ride_fare` ever knew the surcharge existed.
+        //
+        // `ride_subtotal` is the same function settlement and both fare
+        // breakdowns use, so the earnings row cannot disagree with the figure
+        // the driver was shown at the roadside.
+        let subtotal = ride_subtotal(ctx.db.conn(), &r).await?;
+
+        // F7: one rounding, at the end, on the finished subtotal — never per
+        // line item. Integer throughout: this is money owed to a person and has
+        // no business passing through `f64`.
+        let amount = round_kes_to_nearest_ten(subtotal);
+
+        // `is_discounted`/`discount` are the DRIVER's own discount — money they
+        // chose to knock off — and stay separate from a platform-funded
+        // promotion. They must never carry a promotion: the daily earnings
+        // report sums this column, and marketing spend appearing there would
+        // read as the driver having given the money away themselves.
+        //
+        // The two overlapping is worth seeing, though. It is either a generous
+        // driver or a driver app double-counting the promotion, and the second
+        // kind is exactly how a rider ends up charged twice for one discount.
+        if is_discounted && r.discount_amount > Decimal::ZERO {
+            tracing::warn!(
+                tag = "double_discount",
+                ride_id = %ride_id.0,
+                driver_id = %driver_id,
+                driver_discount = %discount,
+                platform_discount = %r.discount_amount,
+                "Driver reported a discount on a ride the platform is already \
+                 discounting"
+            );
+        }
+
         let dr_e_mdl = driver_earning::Model {
             id: ulid_string(),
             driver_id: driver_id.to_owned(),
-            amount: Decimal::from(amount as i32),
+            amount: Decimal::from(amount),
             is_discounted,
             discount: Decimal::from(discount),
             payment_status: "completed".to_string(),
@@ -107,7 +141,7 @@ pub async fn confirm_collected_cash(
         ctx.db
             .update_driver_total_earnings(
                 &DriverId(driver_id),
-                &amount.to_i32().unwrap_or(0),
+                &i32::try_from(amount).unwrap_or(i32::MAX),
             )
             .await
             .map_err(|err| AppError::InternalError(err.to_string()))?;

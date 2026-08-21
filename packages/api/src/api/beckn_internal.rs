@@ -277,6 +277,10 @@ async fn beckn_ride_request(
         vehicle_type: Some(vec![body.vehicle_category]),
         radius: Radius(body.radius_m),
         rider_profile: body.rider,
+        // Network bookings are never discounted: promotions reject the
+        // `beckn_bap` channel outright because cross-network settlement policy
+        // is unresolved, so there is no split for a driver to be told about.
+        promotion: None,
     };
 
     let dispatch_job = DispatchJob {

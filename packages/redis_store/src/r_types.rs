@@ -64,6 +64,12 @@ pub enum AppError {
     ValidationError(String),
     #[error("Lock contention: resource is busy")]
     LockContention,
+    /// The request was valid but the resource is no longer in a state that
+    /// allows it — typically a second actor got there first. Distinct from
+    /// `LockContention`, which means "try again"; this one means "reload, the
+    /// world moved".
+    #[error("Conflict: {0}")]
+    Conflict(String),
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
     #[error("Gone: {0}")]
@@ -108,6 +114,7 @@ impl IntoResponse for AppError {
                 StatusCode::CONFLICT,
                 "Resource is busy, try again".to_string(),
             ),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::TooManyRequests {

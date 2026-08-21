@@ -130,6 +130,96 @@ async fn offers_are_ordered_best_value_first() {
     assert_eq!(ours[2].promotion.id, small);
 }
 
+/// Two campaigns worth exactly the same amount used to be ranked by whatever
+/// order Postgres handed the rows back in, which meant the one that actually
+/// spent was decided by physical row layout. An operator watching a new
+/// campaign sit at zero redemptions had no way to explain it — the older row
+/// won every time, invisibly.
+///
+/// The tie goes to the campaign that expires first: use it or lose it.
+#[tokio::test]
+async fn of_two_equally_good_offers_the_one_expiring_first_is_taken() {
+    let db = connect().await;
+    let rider = seed_rider(&db).await;
+    let now = chrono::Utc::now().fixed_offset();
+
+    // Seeded in the order that would come out WRONG if row order still
+    // decided: the one that should lose is inserted first.
+    let ends_next_month = seed_promotion(
+        &db,
+        PromotionSpec {
+            auto_apply: true,
+            valid_until: Some(now + chrono::Duration::days(30)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let ends_on_saturday = seed_promotion(
+        &db,
+        PromotionSpec {
+            auto_apply: true,
+            valid_until: Some(now + chrono::Duration::days(3)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // Filtered to ours: the suite shares one database and other tests seed
+    // their own live campaigns concurrently.
+    let ours: Vec<String> = offer_ids(&db, &rider, 400, true)
+        .await
+        .into_iter()
+        .filter(|id| *id == ends_on_saturday || *id == ends_next_month)
+        .collect();
+
+    assert_eq!(
+        ours,
+        vec![ends_on_saturday, ends_next_month],
+        "the campaign about to expire should be spent first"
+    );
+}
+
+/// Same value, same expiry — and still a defined answer. The one the operator
+/// set up most recently is the one they meant to run.
+#[tokio::test]
+async fn of_two_offers_alike_in_every_way_the_newer_campaign_is_taken() {
+    let db = connect().await;
+    let rider = seed_rider(&db).await;
+    let now = chrono::Utc::now().fixed_offset();
+    // Identical to the microsecond, so `valid_until` cannot settle this and
+    // the test is genuinely about `created_at`.
+    let expiry = now + chrono::Duration::days(7);
+
+    let last_month = seed_promotion(
+        &db,
+        PromotionSpec {
+            auto_apply: true,
+            valid_until: Some(expiry),
+            created_at: Some(now - chrono::Duration::days(30)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let this_morning = seed_promotion(
+        &db,
+        PromotionSpec {
+            auto_apply: true,
+            valid_until: Some(expiry),
+            created_at: Some(now - chrono::Duration::hours(3)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let ours: Vec<String> = offer_ids(&db, &rider, 400, true)
+        .await
+        .into_iter()
+        .filter(|id| *id == this_morning || *id == last_month)
+        .collect();
+
+    assert_eq!(ours, vec![this_morning, last_month]);
+}
+
 #[tokio::test]
 async fn a_code_the_rider_has_already_used_disappears_from_their_offers() {
     let db = connect().await;

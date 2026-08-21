@@ -57,6 +57,145 @@ pub async fn seed_rider(db: &Database) -> String {
     seed_rider_with_identity(db, None, None).await
 }
 
+/// A profile plus the `driver` row that hangs off it.
+///
+/// Needed wherever money reaches a driver's wallet: `driver_wallets.driver_id`
+/// FKs `driver(id)`, not `profile(id)`, so a profile-only fixture cannot be
+/// credited. Every real driver has both rows — that is how they log in — so
+/// this closes a gap in the fixtures, not one in production.
+pub async fn seed_driver(db: &Database) -> String {
+    let id = seed_rider(db).await;
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO driver (id, password, email_hash, phone_hash)
+            VALUES ($1, 'x', $2, $3)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+            vec![
+                id.clone().into(),
+                format!("driver-email-{id}").into(),
+                format!("driver-phone-{id}").into(),
+            ],
+        ))
+        .await
+        .expect("seed driver");
+    id
+}
+
+/// Insert one version of a typed driver document, exactly the way the upload
+/// handler does (`queries::docs::save_driver_documents`).
+///
+/// `is_active` is set explicitly because the SQL default is FALSE and the
+/// `auto_version_before_insert` trigger only *clears* the flag on older rows —
+/// it never sets it. A fixture that omitted it would produce a row no read path
+/// can see, which looks like a logic bug rather than a fixture bug.
+///
+/// `doc_type` is the DB enum token (e.g. `"DRIVING_LICENSE"`), not the Rust
+/// variant name the save route parses. Returns the new row id; `version` is
+/// assigned by the trigger, so callers must read it back rather than assume.
+pub async fn seed_driver_document(
+    db: &Database,
+    driver_id: &str,
+    doc_type: &str,
+) -> i64 {
+    let file_id = format!("file-{}", ulid_string());
+    let row = db
+        .conn()
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO driver_documents
+                (driver_id, document_type, file_id, nonce, encrypted_key,
+                 metadata, is_active)
+            VALUES ($1, $2::driver_document_type, $3, '\x00'::bytea,
+                    '\x00'::bytea, '{"expiry":"2030-01-01"}'::jsonb, TRUE)
+            RETURNING id
+            "#,
+            vec![driver_id.into(), doc_type.into(), file_id.into()],
+        ))
+        .await
+        .expect("seed driver document")
+        .expect("insert returned no row");
+    row.try_get::<i64>("", "id").expect("read document id")
+}
+
+/// A vehicle row, which is what `driver_vehicle_class` reads to decide whether
+/// the PSV badge / inspection sticker apply. Without one the class defaults to
+/// `Car`, the strictest document set.
+pub async fn seed_vehicle(db: &Database, driver_id: &str, vehicle_type: &str) {
+    let id = ulid_string();
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO vehicle
+                (id, driver_id, vehicle_type, make, model, y_manufacturing,
+                 plate_number, capacity, color)
+            VALUES ($1, $2, $3, 'Toyota', 'Vitz', 2015, $4, 4, 'white')
+            "#,
+            vec![
+                id.into(),
+                driver_id.into(),
+                vehicle_type.into(),
+                // plate_number is varchar(20); a full ULID would overflow it.
+                format!("P-{}", &driver_id[..8]).into(),
+            ],
+        ))
+        .await
+        .expect("seed vehicle");
+}
+
+/// Set a document's review state directly, bypassing the review handler.
+///
+/// Used to build a starting state for a test without asserting anything about
+/// how it got there. Rejections must pass a `reason_code` or the V5 CHECK will
+/// (correctly) refuse the row.
+pub async fn set_document_review(
+    db: &Database,
+    doc_id: i64,
+    status: &str,
+    reason_code: Option<&str>,
+) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE driver_documents
+               SET review_status = $2::document_review_status,
+                   reason_code   = $3::document_reject_reason,
+                   reviewed_at   = NOW(),
+                   reviewed_by   = 'test-admin'
+             WHERE id = $1
+            "#,
+            vec![doc_id.into(), status.into(), reason_code.into()],
+        ))
+        .await
+        .expect("set document review");
+}
+
+/// Rewrite a document's expiry, which `seed_driver_document` fixes at
+/// 2030-01-01.
+///
+/// The resubmission lock is decided against this date, so a test about the
+/// renewal window has to be able to place it relative to today rather than
+/// pick a literal and go stale.
+pub async fn set_document_expiry(db: &Database, doc_id: i64, expiry: &str) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE driver_documents
+               SET metadata = jsonb_build_object('expiry', $2::text)
+             WHERE id = $1
+            "#,
+            vec![doc_id.into(), expiry.into()],
+        ))
+        .await
+        .expect("set document expiry");
+}
+
 /// A rider with the identity anchors the first-ride abuse controls key on:
 /// `customer.phone_hash` and `profile.client_device_id`. Pass the same values
 /// for two riders to model one person with two accounts.
@@ -119,6 +258,15 @@ pub struct PromotionSpec {
     pub status: PromotionStatus,
     pub channel: PromotionChannel,
     pub auto_apply: bool,
+    /// When the campaign stops being valid. `None` = 30 days out.
+    ///
+    /// Two offers worth the same amount are ranked by this, so a test about
+    /// ties has to be able to set it exactly — "30 days from now" evaluated
+    /// twice differs by microseconds, which would settle the tie by accident.
+    pub valid_until: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// When the campaign was created. `None` = now. The tie-break below
+    /// `valid_until` is newest-first.
+    pub created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl Default for PromotionSpec {
@@ -136,6 +284,8 @@ impl Default for PromotionSpec {
             status: PromotionStatus::Active,
             channel: PromotionChannel::SitwegoApp,
             auto_apply: false,
+            valid_until: None,
+            created_at: None,
         }
     }
 }
@@ -152,7 +302,7 @@ pub async fn seed_promotion(db: &Database, spec: PromotionSpec) -> String {
         // The ULID's trailing 16 characters are its random component; the
         // leading 10 are a millisecond timestamp and collide freely between
         // tests that start in the same millisecond.
-        code: ActiveValue::Set(format!("SWG-{}", &id[10..].to_uppercase())),
+        code: ActiveValue::Set(format!("SWG-{}", id[10..].to_uppercase())),
         name: ActiveValue::Set("integration test campaign".to_string()),
         description: ActiveValue::Set(None),
         discount_type: ActiveValue::Set(spec.discount_type),
@@ -161,7 +311,9 @@ pub async fn seed_promotion(db: &Database, spec: PromotionSpec) -> String {
         min_fare: ActiveValue::Set(spec.min_fare),
         ride_types: ActiveValue::Set(spec.ride_types),
         valid_from: ActiveValue::Set(now - chrono::Duration::days(1)),
-        valid_until: ActiveValue::Set(now + chrono::Duration::days(30)),
+        valid_until: ActiveValue::Set(
+            spec.valid_until.unwrap_or(now + chrono::Duration::days(30)),
+        ),
         max_total_redemptions: ActiveValue::Set(spec.max_total_redemptions),
         max_per_rider: ActiveValue::Set(spec.max_per_rider),
         first_ride_only: ActiveValue::Set(spec.first_ride_only),
@@ -173,7 +325,7 @@ pub async fn seed_promotion(db: &Database, spec: PromotionSpec) -> String {
         stackable: ActiveValue::Set(false),
         channel: ActiveValue::Set(spec.channel),
         created_by: ActiveValue::Set("test-admin".to_string()),
-        created_at: ActiveValue::Set(now),
+        created_at: ActiveValue::Set(spec.created_at.unwrap_or(now)),
         updated_at: ActiveValue::Set(now),
     };
 
@@ -267,6 +419,44 @@ pub async fn seed_ride(
         .expect("seed ride");
 }
 
+/// Records the `ride_fare` snapshot that `create_ride` writes at trip start:
+/// the base estimate plus every surcharge, with `total` their sum.
+///
+/// This is the row that carries a waiting charge. `ride.fare` never does —
+/// `start_ride` copies the bare estimate into it — so a test that only seeds a
+/// ride row is testing a ride on which no surcharge exists.
+pub async fn seed_ride_fare(
+    db: &Database,
+    ride_id: &str,
+    base: i64,
+    surcharges: &[(&str, i64)],
+) {
+    let mut components = serde_json::json!({ "estimated_fare": base });
+    let mut total = base;
+    for (key, amount) in surcharges {
+        components[*key] = serde_json::json!(amount);
+        total += *amount;
+    }
+
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO ride_fare
+                (id, ride_id, components, total, status, recorded_at)
+            VALUES ($1, $2, $3::jsonb, $4, 'estimated', NOW())
+            "#,
+            vec![
+                ulid_string().into(),
+                ride_id.into(),
+                components.to_string().into(),
+                total.into(),
+            ],
+        ))
+        .await
+        .expect("seed ride fare");
+}
+
 /// Backdates a reservation so the reaper considers it stale without the test
 /// having to wait out the TTL.
 pub async fn age_reservation(db: &Database, ride_id: &str, minutes: i64) {
@@ -292,4 +482,95 @@ pub async fn promotion(db: &Database, id: &str) -> promotions::Model {
         .await
         .expect("load promotion")
         .expect("promotion exists")
+}
+
+/// One version of an identity document. `with_back` controls whether a back
+/// image was captured — the column is NOT NULL, so "no back" is the empty
+/// string rather than NULL, and the read path has to tell those apart.
+pub async fn seed_identity_document(
+    db: &Database,
+    driver_id: &str,
+    subtype: &str,
+    with_back: bool,
+) -> i64 {
+    let front = format!("front-{}", ulid_string());
+    let back = if with_back {
+        format!("back-{}", ulid_string())
+    } else {
+        String::new()
+    };
+    let row = db
+        .conn()
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO driver_identity_documents
+                (driver_id, id_number, document_subtype, file_id_front,
+                 front_nonce, front_encrypted_key, back_nonce,
+                 back_encrypted_key, file_id_back, is_active)
+            VALUES ($1, '12345678', $2, $3, '\x00'::bytea, '\x00'::bytea,
+                    '\x00'::bytea, '\x00'::bytea, $4, TRUE)
+            RETURNING id
+            "#,
+            vec![driver_id.into(), subtype.into(), front.into(), back.into()],
+        ))
+        .await
+        .expect("seed identity document")
+        .expect("insert returned no row");
+    row.try_get::<i64>("", "id").expect("read identity id")
+}
+
+/// Set an identity document's review columns directly, bypassing the service
+/// layer so a test can arrange a state without depending on the code under test.
+pub async fn set_identity_review(
+    db: &Database,
+    doc_id: i64,
+    status: &str,
+    reason_code: Option<&str>,
+) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE driver_identity_documents
+               SET review_status = $2::document_review_status,
+                   reason_code = $3::document_reject_reason,
+                   reviewed_at = now()
+             WHERE id = $1
+            "#,
+            vec![doc_id.into(), status.into(), reason_code.into()],
+        ))
+        .await
+        .expect("set identity review");
+}
+
+/// Give a driver a profile photo in a chosen review state.
+pub async fn set_driver_photo(
+    db: &Database,
+    driver_id: &str,
+    status: &str,
+    reason_code: Option<&str>,
+) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE driver
+               SET photo_id = $2,
+                   photo_nonce = '\x00'::bytea,
+                   photo_encrypted_key = '\x00'::bytea,
+                   photo_review_status = $3::document_review_status,
+                   photo_reason_code = $4::document_reject_reason,
+                   photo_reviewed_at = now()
+             WHERE id = $1
+            "#,
+            vec![
+                driver_id.into(),
+                format!("photo-{}", ulid_string()).into(),
+                status.into(),
+                reason_code.into(),
+            ],
+        ))
+        .await
+        .expect("set driver photo");
 }

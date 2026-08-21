@@ -100,6 +100,16 @@ RUN chown -R nobody:nogroup /usr/src/api/packages/api
 # Run as non-root user
 USER nobody:nogroup
 
+# Feature flags, on by default in the image.
+#
+# Both fields are `#[serde(default)]` in the config, and `bool` defaults to
+# false — so an image without these starts with discounts and driver payouts
+# silently switched OFF, which looks like a code fault rather than a missing
+# variable. Ordinary ENV, so `docker run -e`, compose and the orchestrator all
+# still override them.
+ENV PROMOTIONS_ENABLED=true \
+    PAYOUTS_ENABLED=true
+
 # Expose port and add health check
 EXPOSE 8090
 HEALTHCHECK --interval=30s --timeout=3s \

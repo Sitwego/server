@@ -195,6 +195,67 @@ pub enum DocumentReviewStatus {
     #[sea_orm(string_value = "REJECTED")]
     Rejected,
 }
+/// Why a document was rejected. A code rather than free text alone, because
+/// free text cannot be localized (the driver app is going Swahili) and cannot be
+/// counted — "how many licenses fail as unreadable?" is a question the note
+/// column can never answer. The client maps code to string; `Other` carries its
+/// explanation in `reason_note`.
+#[derive(
+    Serialize,
+    Deserialize,
+    Debug,
+    PartialEq,
+    Eq,
+    Clone,
+    Copy,
+    EnumIter,
+    DeriveActiveEnum,
+)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "Enum",
+    enum_name = "document_reject_reason"
+)]
+// Same reasoning as DocumentReviewStatus above: emit the DB tokens, not the
+// Rust variant names, so the admin BFF and driver app see one vocabulary.
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DocumentRejectReason {
+    #[sea_orm(string_value = "IMAGE_UNREADABLE")]
+    ImageUnreadable,
+    #[sea_orm(string_value = "PARTIAL_DOCUMENT")]
+    PartialDocument,
+    #[sea_orm(string_value = "WRONG_DOCUMENT_TYPE")]
+    WrongDocumentType,
+    #[sea_orm(string_value = "EXPIRED_DOCUMENT")]
+    ExpiredDocument,
+    #[sea_orm(string_value = "NAME_MISMATCH")]
+    NameMismatch,
+    #[sea_orm(string_value = "OTHER")]
+    Other,
+}
+
+impl DocumentRejectReason {
+    /// `Other` is the only code that says nothing on its own, so it is the only
+    /// one that obliges the reviewer to write a note.
+    pub fn requires_note(self) -> bool {
+        matches!(self, DocumentRejectReason::Other)
+    }
+
+    /// English rendering, used to keep the legacy free-text `reject_reason`
+    /// column populated for readers that predate reason codes. Client-facing
+    /// text is the app's job — it maps the code so the string can be localized.
+    pub fn label(self) -> &'static str {
+        match self {
+            DocumentRejectReason::ImageUnreadable => "Image unreadable",
+            DocumentRejectReason::PartialDocument => "Document is incomplete",
+            DocumentRejectReason::WrongDocumentType => "Wrong document type",
+            DocumentRejectReason::ExpiredDocument => "Document has expired",
+            DocumentRejectReason::NameMismatch => "Name does not match",
+            DocumentRejectReason::Other => "Other",
+        }
+    }
+}
+
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, DeriveEntityModel, Serialize,
 )]
@@ -221,9 +282,19 @@ pub struct Model {
     pub reviewed_by: Option<String>,
     #[sea_orm(nullable)]
     pub reviewed_at: Option<DateTimeWithTimeZone>,
-    /// Reason shown to the driver when a document is rejected.
+    /// Legacy free-text reason. Still written alongside the code so existing
+    /// readers (admin BFF, any manual query) keep working; new code should
+    /// prefer `reason_code` + `reason_note`.
     #[sea_orm(column_type = "Text", nullable)]
     pub reject_reason: Option<String>,
+    /// Structured rejection reason. A DB CHECK guarantees this is set whenever
+    /// `review_status` is `Rejected`.
+    #[sea_orm(nullable)]
+    pub reason_code: Option<DocumentRejectReason>,
+    /// Free-text elaboration on `reason_code`; required when the code is
+    /// `Other`, optional otherwise.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub reason_note: Option<String>,
     #[sea_orm(
         column_type = "TimestampWithTimeZone",
         default_value = "CURRENT_TIMESTAMP"

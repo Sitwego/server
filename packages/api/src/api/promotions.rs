@@ -82,13 +82,9 @@ pub async fn validate_promotion(
         )));
     }
 
-    let Some(promotion) = ctx.db.find_promotion_by_code(&code).await? else {
-        log_rejection(&rider_id, &code, RejectionReason::InvalidCode);
-        return Ok(Response::OK(ValidatePromotionResponse::rejected(
-            RejectionReason::InvalidCode,
-        )));
-    };
-
+    // Built before the lookup so an unknown code is logged with the same
+    // context an eligible one is — otherwise the one rejection you most want
+    // to explain is the one line that says least.
     let ride = RideContext {
         ride_type: body.ride_type.to_string(),
         estimated_fare: body.estimated_fare,
@@ -96,6 +92,13 @@ pub async fn validate_promotion(
         channel: PromotionChannel::SitwegoApp,
         // Replaced by the real PostGIS answer inside validate_promotion.
         geo_ok: true,
+    };
+
+    let Some(promotion) = ctx.db.find_promotion_by_code(&code).await? else {
+        log_rejection(&rider_id, &code, &ride, RejectionReason::InvalidCode);
+        return Ok(Response::OK(ValidatePromotionResponse::rejected(
+            RejectionReason::InvalidCode,
+        )));
     };
 
     let outcome = ctx
@@ -119,7 +122,7 @@ pub async fn validate_promotion(
             reason: None,
         })),
         Err(reason) => {
-            log_rejection(&rider_id, &code, reason);
+            log_rejection(&rider_id, &code, &ride, reason);
             // Reasons that would confirm a guessed code names a real campaign
             // are collapsed into INVALID_CODE; eligibility reasons are useful
             // feedback and are passed through.
@@ -203,11 +206,25 @@ pub async fn available_promotions(
 
 /// Every rejection is logged with its reason so "why are redemptions low" is
 /// answerable from data rather than guesswork.
-fn log_rejection(rider_id: &str, code: &str, reason: RejectionReason) {
+///
+/// The reason logged is the TRUE one, before the masking that protects the
+/// endpoint from being used to enumerate codes — the mask is for the rider,
+/// not for us. `ride` is logged with it because most refusals are not about
+/// the code at all: a campaign with a `min_fare` refuses a fare quoted before
+/// the estimate landed, and from outside that is indistinguishable from a bad
+/// code. Without the fare in this line, that is unanswerable.
+fn log_rejection(
+    rider_id: &str,
+    code: &str,
+    ride: &RideContext,
+    reason: RejectionReason,
+) {
     info!(
         tag = "promotion_rejected",
         rider_id = %rider_id,
         code = %code,
+        ride_type = %ride.ride_type,
+        estimated_fare = ride.estimated_fare,
         reason = reason.as_str(),
         "Promotion validation rejected"
     );

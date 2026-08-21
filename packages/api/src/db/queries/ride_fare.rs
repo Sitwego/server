@@ -273,3 +273,56 @@ impl RideFareQueries for Database {
         .map_err(|err| AppError::DatabaseError(err.to_string()))
     }
 }
+
+/// **F2** — the post-surcharge subtotal, in whole KES.
+///
+/// `base + Σ surcharges`, which is exactly what `ride_fare.total` holds: the
+/// snapshot is written with every component summed (`api/rides.rs`,
+/// `create_ride`), and this table's own migration calls it the source of truth.
+///
+/// **`ride.fare` is not that number.** `start_ride` copies `ride_requests.fare`
+/// into it — the bare estimate — and the only thing that writes it again is the
+/// stop-detour reprice. A waiting charge reaches `ride_fare.components` and
+/// stops there. Reading `ride.fare` therefore prices against a subtotal the
+/// rider was never quoted, and it cost real money twice over: a 500 fare with a
+/// 20 waiting charge and a 30 promotion charged the rider 470 instead of 490,
+/// and credited the driver 500 for a trip on which they had earned 520.
+///
+/// Every surface that states what a ride was worth reads this: settlement, the
+/// driver/rider fare breakdowns, and driver earnings. One function so they
+/// cannot drift, which is the whole reason the defect above was possible.
+///
+/// The fallback is `ride.driver_fare()` — **not** `ride.fare`. On a settled
+/// discounted ride `fare` is what the RIDER paid, so falling back to it on a
+/// ride whose snapshot is missing would pay the driver the discounted amount
+/// and hand them the marketing spend to fund (D1).
+///
+/// Reads the LATEST snapshot: `create_ride` writes `estimated`, adding a stop
+/// writes `updated`, and the newest is the live subtotal.
+pub async fn ride_subtotal(
+    conn: &impl ConnectionTrait,
+    ride: &crate::schemas::ride::Model,
+) -> Result<i64, AppError> {
+    use num_traits::ToPrimitive;
+
+    let whole = |v: Option<Decimal>| -> i64 {
+        v.and_then(|d| d.trunc().to_i64()).unwrap_or(0)
+    };
+    let floor = whole(ride.driver_fare());
+
+    let latest = ride_fare::Entity::find()
+        .filter(ride_fare::Column::RideId.eq(&ride.id))
+        .order_by_desc(ride_fare::Column::RecordedAt)
+        .one(conn)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+    let Some(snapshot) = latest else {
+        return Ok(floor);
+    };
+
+    // A snapshot pricing the ride BELOW the ride row is not a subtotal — it is
+    // stale or partial, and trusting it would quietly cut what the driver
+    // earns. The ride row wins, which errs toward the driver (D1).
+    Ok(whole(Some(snapshot.total)).max(floor))
+}

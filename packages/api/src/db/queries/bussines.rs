@@ -93,11 +93,13 @@ pub trait SubscriptionsPlans {
         chekout_req_id: &str,
     ) -> impl std::future::Future<Output = Result<Option<ipn::Model>>> + Send;
 
+    /// The driver's subscription state, including the promo credits that
+    /// explain why `amount_due` is lower than the plan cost alone implies.
     fn get_driver_subscription_status(
         &self,
         driver_id: &str,
     ) -> impl std::future::Future<
-        Output = Result<Option<SubscriptionStatus>, AppError>,
+        Output = Result<Option<SubscriptionStatusResponse>, AppError>,
     > + Send;
 
     #[allow(clippy::too_many_arguments)]
@@ -141,6 +143,24 @@ pub struct SubscriptionStatus {
     pub amount_due: Option<Decimal>,
     pub last_billed_at: Option<DateTimeWithTimeZone>,
     pub auto_pay_status: AutoPayStatus,
+}
+
+/// [`SubscriptionStatus`], wrapped.
+///
+/// This briefly also carried `promo_credits_applied` and a list of promo credit
+/// lines, back when a discounted ride repaid the driver by shrinking their
+/// subscription bill. It no longer does: the platform's share is paid into the
+/// driver's wallet, so those fields would read zero on every request and look
+/// like a bug. Promotion credits now appear in `GET /driver/wallet/transactions`
+/// under `reference = "promotion_credit"`, next to referral rewards — one place
+/// a driver looks for money Sitwego owes them.
+///
+/// The wrapper itself is kept so the shape stays stable for shipped apps and so
+/// there is somewhere to put the next subscription-adjacent field.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct SubscriptionStatusResponse {
+    #[serde(flatten)]
+    pub status: SubscriptionStatus,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -659,7 +679,7 @@ impl SubscriptionsPlans for Database {
     async fn get_driver_subscription_status(
         &self,
         driver_id: &str,
-    ) -> Result<Option<SubscriptionStatus>, AppError> {
+    ) -> Result<Option<SubscriptionStatusResponse>, AppError> {
         let sub_data = subscriptions::Entity::find()
             .select_only()
             .filter(subscriptions::Column::DriverId.eq(driver_id))
@@ -692,7 +712,16 @@ impl SubscriptionsPlans for Database {
             .one(self.conn())
             .await
             .map_err(|err| AppError::DatabaseError(err.to_string()))?;
-        Ok(sub_data)
+
+        let Some(status) = sub_data else {
+            return Ok(None);
+        };
+
+        // No promo-credit lines here any more. A discounted ride pays the
+        // driver through their wallet, so nothing about it reaches `amount_due`
+        // and there is nothing on this screen to explain. See
+        // `queries::wallet` and `GET /driver/wallet/transactions`.
+        Ok(Some(SubscriptionStatusResponse { status }))
     }
 
     async fn confirm_payment(

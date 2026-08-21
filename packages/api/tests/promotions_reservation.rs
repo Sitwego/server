@@ -77,6 +77,39 @@ async fn reserves_a_discount_and_moves_the_counters() {
     assert_eq!(promo.redemption_count, 1);
 }
 
+/// Reserving moves `budget_spent` on the campaign row, and every partial
+/// update in this codebase is built from `..Default::default()` — so anything
+/// the entity's `new()` stamps gets written by that update too. `created_at`
+/// used to be stamped there, so a campaign's creation date was rewritten on
+/// every single booking.
+///
+/// This is the path that made it bite: an admin edit is rare, but a booking is
+/// not, so a busy campaign's recorded creation date was never more than one
+/// ride old. `list_promotions` orders by it.
+#[tokio::test]
+async fn a_booking_does_not_reset_how_old_the_campaign_is() {
+    let db = connect().await;
+    let rider = seed_rider(&db).await;
+    let promo_id = seed_promotion(&db, PromotionSpec::default()).await;
+
+    let opened = promotion(&db, &promo_id).await.created_at;
+
+    db.reserve_promotion(request(&promo_id, &rider, &ulid_string(), 400))
+        .await
+        .expect("reserve");
+
+    let after = promotion(&db, &promo_id).await;
+    assert_eq!(
+        after.created_at, opened,
+        "reserving a discount moved the campaign's creation date"
+    );
+    assert_eq!(after.budget_spent, 50, "the reservation did happen");
+    assert!(
+        after.updated_at >= opened,
+        "updated_at is the field that should move"
+    );
+}
+
 #[tokio::test]
 async fn d3_one_promotion_per_ride() {
     let db = connect().await;

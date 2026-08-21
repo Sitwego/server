@@ -18,7 +18,7 @@ use crate::{
     api_responses::responces::Response,
     auth_token::Claims,
     queries::{
-        bussines::{SubscriptionStatus, SubscriptionsPlans},
+        bussines::{SubscriptionStatusResponse, SubscriptionsPlans},
         drivers::{
             DriverCategorySelection, DriverQueries, DriverVehicleAndCategories,
         },
@@ -49,7 +49,9 @@ pub async fn set_driver_photo(
             &body.photo_encrypted_key,
         )
         .await
-        .map_err(|err| AppError::InternalError(err.to_string()))?;
+        // Shares the documents mapping so a refused photo reads as a 409 with
+        // its reason, exactly like a refused document.
+        .map_err(crate::api::docs::document_write_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -138,7 +140,7 @@ pub async fn get_driver_simple_profile(
 pub async fn get_driver_subscription_status(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(driver_id): Extension<String>,
-) -> Result<Result<Response<SubscriptionStatus>>, AppError> {
+) -> Result<Result<Response<SubscriptionStatusResponse>>, AppError> {
     let status = ctx.db.get_driver_subscription_status(&driver_id).await?;
 
     match status {

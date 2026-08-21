@@ -9,8 +9,8 @@
 
 use db_store::Database;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, FromQueryResult, JoinType, QueryFilter,
-    QueryOrder, QuerySelect, RelationTrait, entity::prelude::*,
+    ActiveValue::Set, ColumnTrait, FromQueryResult, JoinType, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait, entity::prelude::*,
 };
 use serde::Serialize;
 use utils::Result;
@@ -68,6 +68,13 @@ pub trait AdminDrivers {
         offset: u64,
     ) -> impl std::future::Future<Output = Result<Vec<DriverListView>>> + Send;
 
+    /// How many drivers an admin has switched on — the fleet that can take
+    /// work. Counted in the database: the directory above is paged, so summing
+    /// a page would stop being the truth the moment the fleet outgrows one.
+    fn activated_driver_count(
+        &self,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+
     /// Fetch one driver joined to their profile, including the encrypted contact
     /// blob (decrypted by the handler) — backs the detail header.
     fn get_driver_detail(
@@ -119,6 +126,18 @@ impl AdminDrivers for Database {
             .await?;
 
         Ok(rows)
+    }
+
+    async fn activated_driver_count(&self) -> Result<u64> {
+        // `activated` is nullable, so the filter is stated as `= TRUE` rather
+        // than as a negation of "off": only an explicit yes counts, and a row
+        // carrying no decision is not one.
+        let count = driver::Entity::find()
+            .filter(driver::Column::Activated.eq(true))
+            .count(self.conn())
+            .await?;
+
+        Ok(count)
     }
 
     async fn get_driver_detail(

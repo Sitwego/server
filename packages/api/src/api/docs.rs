@@ -2,7 +2,7 @@ use std::{io::Read, str::FromStr, sync::Arc};
 
 use axum::{
     Extension, Json,
-    extract::Path,
+    extract::{Path, Query},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -20,6 +20,8 @@ use utils::Result;
 use crate::{
     APIContext,
     queries::{
+        admin::docs::{AdminDocuments, DocKind},
+        admin::drivers::AdminDrivers,
         docs::{Documents, DriverIdentityInputs},
         drivers::DriverQueries,
     },
@@ -127,6 +129,25 @@ pub struct DriverIdentityDocuments {
     pub file_id_back: String,
 }
 
+/// Turn a document-write failure into a response.
+///
+/// A refusal — an approved document the driver may not replace — is a 409 with
+/// a message they can act on. Everything else keeps the existing treatment:
+/// `AppError::DatabaseError` logs the detail and tells the client only
+/// "Database error", so a query fault cannot leak schema through the wire.
+///
+/// Without this the blanket `map_err` on each handler would flatten the refusal
+/// into a 500, and the driver would be told the server was broken when in fact
+/// they had been told no.
+pub fn document_write_error(err: utils::Error) -> AppError {
+    match err {
+        utils::Error::Http(StatusCode::CONFLICT, message, _) => {
+            AppError::Conflict(message)
+        }
+        other => AppError::DatabaseError(other.to_string()),
+    }
+}
+
 // #[axum_macros::debug_handler]
 pub async fn save_driver_identity_documents(
     Extension(client_id): Extension<String>,
@@ -149,7 +170,7 @@ pub async fn save_driver_identity_documents(
             },
         )
         .await
-        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+        .map_err(document_write_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -182,7 +203,7 @@ pub async fn save_driver_documents(
             },
         )
         .await
-        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+        .map_err(document_write_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -196,6 +217,133 @@ pub async fn save_vehicle_info(
         .await
         .map_err(|err| AppError::InternalError(err.to_string()))?;
     Ok(StatusCode::OK)
+}
+
+/// Every document that applies to the authenticated driver, with its status and
+/// — when refused — why.
+///
+/// The driver is taken from the auth extension, never from the request, so a
+/// driver can only ever read their own documents.
+pub async fn get_driver_documents(
+    Extension(client_id): Extension<String>,
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let docs = ctx
+        .db
+        .driver_document_statuses(&client_id)
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+    Ok(Json(docs).into_response())
+}
+
+/// Serve one of the authenticated driver's own document images, decrypted.
+///
+/// `kind` is `document`, `identity` or `photo`, matching `kind` in
+/// `GET /driver/documents`. Ownership is checked against the id in the token and
+/// a mismatch is reported as 404 rather than 403, so this cannot be used to
+/// probe which document ids exist (V8).
+///
+/// This replaces `get_driver_document`, which could never have worked: it passed
+/// empty key material to the decrypt call instead of reading the row's nonce and
+/// encrypted key.
+pub async fn get_driver_document_image(
+    Extension(client_id): Extension<String>,
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Path((kind, doc_id)): Path<(String, i64)>,
+    Query(q): Query<ImageSide>,
+) -> Result<Response, AppError> {
+    let back = q.side.as_deref() == Some("back");
+    let bucket = &ctx.config.bucket;
+
+    let (path_id, encrypted_key, nonce) = match kind
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "photo" => {
+            let blob = ctx
+                .db
+                .get_driver_photo_ref(&client_id)
+                .await
+                .map_err(|e| AppError::InternalError(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("no profile photo".into()))?;
+            (
+                format!("driver-docs/{client_id}/{}", blob.photo_id),
+                blob.encrypted_key,
+                blob.nonce,
+            )
+        }
+        other => {
+            let doc_kind = match other {
+                "document" | "documents" => DocKind::Document,
+                "identity" => DocKind::Identity,
+                _ => {
+                    return Err(AppError::ValidationError(format!(
+                        "unknown document kind '{other}'"
+                    )));
+                }
+            };
+            let blob = ctx
+                .db
+                .get_document_blob_ref(doc_kind, doc_id, back)
+                .await
+                .map_err(|e| AppError::InternalError(e.to_string()))?
+                .ok_or_else(|| {
+                    AppError::NotFound("document not found".into())
+                })?;
+
+            // The id came from the path, so it has to be proved to belong to
+            // the caller before anything is decrypted.
+            if blob.driver_id != client_id {
+                return Err(AppError::NotFound("document not found".into()));
+            }
+            (
+                format!("driver-docs/{client_id}/{}", blob.file_id),
+                blob.encrypted_key,
+                blob.nonce,
+            )
+        }
+    };
+
+    let data = ctx
+        .config
+        .aws_credentials()
+        .get_uploaded_file_from_s3(&path_id, bucket, &encrypted_key, &nonce)
+        .await?;
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg".to_string()),
+            (header::CONTENT_DISPOSITION, "inline".to_owned()),
+            // A document image is personal data; it must not sit in a shared
+            // cache, and the app refetches it rarely enough not to need one.
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+/// Which side of a two-sided document to serve.
+#[derive(Debug, Deserialize)]
+pub struct ImageSide {
+    pub side: Option<String>,
+}
+
+/// Every version of one of the driver's documents, newest first.
+pub async fn get_driver_document_history(
+    Extension(client_id): Extension<String>,
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Path(doc_type): Path<String>,
+) -> Result<Response, AppError> {
+    let doc_type = DriverDocumentType::from_str(&doc_type).map_err(|_| {
+        AppError::ValidationError(format!("unknown document type '{doc_type}'"))
+    })?;
+    let versions = ctx
+        .db
+        .driver_document_history(&client_id, doc_type)
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+    Ok(Json(versions).into_response())
 }
 
 pub async fn get_driver_document(

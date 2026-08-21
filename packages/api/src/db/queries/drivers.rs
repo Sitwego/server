@@ -3,7 +3,9 @@
 use crate::{
     api::profile::ProfileCreateObject,
     helper,
+    queries::{doc_status, resubmission},
     schemas::{
+        docs::DocumentReviewStatus,
         driver::{self, ActiveModel, Entity},
         driver_stats, profile, subscriptions, vehicle,
         vehicle_category_mappings,
@@ -426,30 +428,102 @@ impl DriverQueries for Database {
         photo_nonce: &[u8],
         photo_encrypted_key: &[u8],
     ) -> utils::Result<()> {
-        self.transaction(move |tx| {
-            let driver_id = driver_id.0.to_owned();
-            let photo_id = photo_id.to_owned();
-            let photo_nonce = photo_nonce.to_vec();
-            let photo_encrypted_key = photo_encrypted_key.to_vec();
+        // Retried like the document uploads are. This transaction now READS the
+        // current photo before writing it — the resubmission gate has to know
+        // whether the existing one is approved — and under SERIALIZABLE a
+        // read-then-write is exactly the shape that gets cancelled as a pivot
+        // when two of them overlap. A driver double-tapping upload would
+        // otherwise see a 500 for a request that merely needed retrying.
+        let owner = driver_id.0.clone();
+        for attempt in 0..=crate::queries::docs::SERIALIZATION_RETRIES {
+            let driver_id = DriverId(owner.clone());
+            let photo_id = photo_id.clone();
+            let outcome = self
+                .transaction(move |tx| {
+                    let driver_id = driver_id.0.to_owned();
+                    let photo_id = photo_id.to_owned();
+                    let photo_nonce = photo_nonce.to_vec();
+                    let photo_encrypted_key = photo_encrypted_key.to_vec();
 
-            Box::pin(async move {
-                let _ = driver::ActiveModel {
-                    id: Set(driver_id),
-                    photo_id: Set(Some(photo_id)),
-                    photo_nonce: Set(Some(photo_nonce)),
-                    // Store the KMS ciphertext blob so the photo can be
-                    // decrypted after a restart via kms:Decrypt.
-                    photo_encrypted_key: Set(Some(photo_encrypted_key)),
-                    ..Default::default()
+                    Box::pin(async move {
+                        // The photo is the one document with no version history: this
+                        // update overwrites it in place, so an approved photo that
+                        // could be replaced would leave nothing to audit and no way to
+                        // tell that the verified face had changed.
+                        let current = driver::Entity::find_by_id(&driver_id)
+                            .one(&*tx)
+                            .await?
+                            .ok_or_else(|| {
+                                utils::Error::Http(
+                                    axum::http::StatusCode::NOT_FOUND,
+                                    "driver not found".to_string(),
+                                    hyper::HeaderMap::new(),
+                                )
+                            })?;
+                        let status = doc_status::photo_status(
+                            current.photo_id.is_some(),
+                            current.photo_review_status,
+                        );
+
+                        resubmission::ensure_can_resubmit(
+                            &*tx,
+                            &driver_id,
+                            resubmission::KIND_PHOTO,
+                            resubmission::PROFILE_PHOTO,
+                            status,
+                        )
+                        .await?;
+
+                        let _ = driver::ActiveModel {
+                            id: Set(driver_id),
+                            photo_id: Set(Some(photo_id)),
+                            photo_nonce: Set(Some(photo_nonce)),
+                            // Store the KMS ciphertext blob so the photo can be
+                            // decrypted after a restart via kms:Decrypt.
+                            photo_encrypted_key: Set(Some(photo_encrypted_key)),
+                            // A new photo has not been reviewed, so the review state
+                            // has to travel with it. Leaving it alone is not harmless:
+                            // `review_driver_photo` only acts on a row whose status is
+                            // Pending, so a replacement for a REJECTED photo would sit
+                            // there permanently unreviewable — the driver having done
+                            // exactly what they were asked to.
+                            photo_review_status: Set(
+                                DocumentReviewStatus::Pending,
+                            ),
+                            photo_reviewed_by: Set(None),
+                            photo_reviewed_at: Set(None),
+                            photo_reason_code: Set(None),
+                            photo_reason_note: Set(None),
+                            ..Default::default()
+                        }
+                        .update(&*tx)
+                        .await
+                        .map_err(utils::Error::Database)?;
+                        Ok(())
+                    })
+                })
+                .await;
+
+            match outcome {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if crate::queries::docs::is_serialization_abort(&e)
+                        && attempt
+                            < crate::queries::docs::SERIALIZATION_RETRIES =>
+                {
+                    tracing::warn!(
+                        tag = "photo_upload_serialization_retry",
+                        driver_id = %owner,
+                        attempt,
+                        "retrying profile photo upload after a serialization \
+                         abort"
+                    );
+                    continue;
                 }
-                .update(&*tx)
-                .await
-                .map_err(utils::Error::Database)?;
-                Ok(())
-            })
-        })
-        .await?;
-        Ok(())
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!("the loop returns on every path")
     }
 
     async fn get_driver_info(

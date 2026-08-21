@@ -6,6 +6,7 @@ pub mod customer;
 pub mod docs;
 pub mod driver;
 pub mod nearby_drivers;
+pub mod payouts;
 pub mod preferences;
 pub mod profile;
 pub mod promotions;
@@ -169,6 +170,23 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/get-driver-documents/{path_id}",
             get(docs::get_driver_document).layer(user_layer.clone()),
         )
+        // Driver-facing document state. Until these existed the app had no way
+        // to show a driver that a document had been rejected, or why.
+        .route(
+            "/driver/documents",
+            get(docs::get_driver_documents).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/documents/{document_type}/history",
+            get(docs::get_driver_document_history).layer(user_layer.clone()),
+        )
+        // Thumbnails for the documents screen. Placed after the history route
+        // so the literal `image` segment cannot be swallowed by
+        // `{document_type}`.
+        .route(
+            "/driver/documents/{kind}/{doc_id}/image",
+            get(docs::get_driver_document_image).layer(user_layer.clone()),
+        )
         .route(
             "/save-driver-identity-documents/{id_type}",
             post(docs::save_driver_identity_documents)
@@ -285,6 +303,19 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/api/rides/{ride_id}/fare",
             get(ride_fare::get_current_fare).layer(user_layer.clone()),
         )
+        // What the driver collects vs what they earn. Driver-only — the rider
+        // reads their own fare from the routes above.
+        .route(
+            "/api/rides/{ride_id}/driver-fare-breakdown",
+            get(rides::get_driver_fare_breakdown).layer(user_layer.clone()),
+        )
+        // What the rider owes and the discount behind it. Rider-only, and the
+        // same underlying split as the driver route above so the two apps
+        // cannot quote different numbers for one ride.
+        .route(
+            "/api/rides/{ride_id}/rider-fare-breakdown",
+            get(rides::get_rider_fare_breakdown).layer(user_layer.clone()),
+        )
         .route(
             "/api/rides/{ride_id}/fare/history",
             get(ride_fare::get_fare_history).layer(user_layer.clone()),
@@ -325,7 +356,25 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         )
         .route(
             "/driver/wallet/transactions",
-            get(wallet::get_wallet_transactions).layer(user_layer),
+            get(wallet::get_wallet_transactions).layer(user_layer.clone()),
+        )
+        // What the balance is made of: the discounted rides behind it, and
+        // which of them the driver has actually been paid for.
+        .route(
+            "/driver/wallet/discounted-rides",
+            get(wallet::get_discounted_rides).layer(user_layer.clone()),
+        )
+        // Moving wallet money out to M-Pesa. Note the withdraw route takes no
+        // phone number — the recipient is derived from the driver's own
+        // encrypted profile, because a caller-supplied payout number is a
+        // redirect-funds bug.
+        .route(
+            "/driver/wallet/withdraw",
+            post(payouts::withdraw).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/wallet/payouts",
+            get(payouts::payout_history).layer(user_layer),
         )
 }
 

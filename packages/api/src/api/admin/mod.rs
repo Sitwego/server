@@ -10,6 +10,7 @@
 pub mod email_templates;
 pub mod promotions;
 
+use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::{
@@ -31,9 +32,10 @@ use crate::APIContext;
 use crate::queries::admin::docs::{AdminDocuments, DocKind};
 use crate::queries::admin::drivers::AdminDrivers;
 use crate::queries::bussines::SubscriptionsPlans;
+use crate::queries::docs::Documents;
 use crate::queries::drivers::DriverQueries;
 use crate::queries::referral::{ReferralQueries, RewardOutcome};
-use crate::schemas::docs::DocumentReviewStatus;
+use crate::schemas::docs::{DocumentRejectReason, DocumentReviewStatus};
 use crate::schemas::referral_rewards::ReferralRewardType;
 use crate::types::{DriverId, VehicleCategory};
 
@@ -87,6 +89,7 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .route("/admin/billing/run", post(run_billing))
         // --- driver directory ---
         .route("/admin/drivers", get(list_drivers))
+        .route("/admin/drivers/stats", get(driver_counts))
         .route("/admin/drivers/{driver_id}/profile", get(driver_profile))
         .route("/admin/drivers/{driver_id}/photo", get(driver_photo))
         .route(
@@ -104,10 +107,18 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .route("/admin/plans", get(list_plans))
         .route("/admin/drivers/{driver_id}/documents", get(list_documents))
         .route(
+            "/admin/drivers/{driver_id}/documents/{document_type}/history",
+            get(document_history),
+        )
+        .route(
             "/admin/drivers/{driver_id}/readiness",
             get(driver_readiness),
         )
         .route("/admin/drivers/{driver_id}/activate", post(activate_driver))
+        .route(
+            "/admin/drivers/{driver_id}/documents/{kind}/{document_type}/unlock",
+            post(unlock_document),
+        )
         .route(
             "/admin/documents/{kind}/{doc_id}/review",
             post(review_document),
@@ -227,6 +238,26 @@ async fn list_drivers(
 }
 
 #[derive(Debug, Serialize)]
+struct DriverStatsResponse {
+    activated: u64,
+}
+
+/// Headcount for the dashboard overview card: drivers an admin has switched on.
+///
+/// Answers with an object rather than a bare number so a second figure can be
+/// added later without breaking the clients reading this one.
+async fn driver_counts(
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let activated = ctx
+        .db
+        .activated_driver_count()
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))?;
+    Ok(Json(DriverStatsResponse { activated }).into_response())
+}
+
+#[derive(Debug, Serialize)]
 struct DriverProfileResponse {
     id: String,
     first_name: Option<String>,
@@ -331,15 +362,11 @@ async fn review_driver_photo(
 ) -> Result<StatusCode, AppError> {
     let reviewed_by = acting_admin(&headers)?;
 
-    let status = if body.approve {
-        DocumentReviewStatus::Approved
+    let (status, reason_code, reason_note) = if body.approve {
+        (DocumentReviewStatus::Approved, None, None)
     } else {
-        if body.reason.as_deref().unwrap_or("").trim().is_empty() {
-            return Err(AppError::ValidationError(
-                "a reason is required when rejecting a photo".into(),
-            ));
-        }
-        DocumentReviewStatus::Rejected
+        let (code, note) = body.resolve_reason();
+        (DocumentReviewStatus::Rejected, code, note)
     };
 
     ctx.db
@@ -347,10 +374,10 @@ async fn review_driver_photo(
             &driver_id,
             status,
             &reviewed_by,
-            body.reason.as_deref(),
+            reason_code,
+            reason_note,
         )
-        .await
-        .map_err(|e| AppError::InternalError(e.to_string()))?;
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -382,6 +409,26 @@ pub(crate) fn acting_admin(headers: &HeaderMap) -> Result<String, AppError> {
         })
 }
 
+/// Every version of one of a driver's documents, newest first — the trail
+/// behind the single row `list_documents` returns.
+async fn document_history(
+    Path((driver_id, doc_type)): Path<(String, String)>,
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let doc_type = crate::schemas::docs::DriverDocumentType::from_str(
+        &doc_type,
+    )
+    .map_err(|_| {
+        AppError::ValidationError(format!("unknown document type '{doc_type}'"))
+    })?;
+    let versions = ctx
+        .db
+        .driver_document_history(&driver_id, doc_type)
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))?;
+    Ok(Json(versions).into_response())
+}
+
 /// List a driver's active documents with their current review state.
 async fn list_documents(
     Path(driver_id): Path<String>,
@@ -399,8 +446,41 @@ async fn list_documents(
 struct ReviewReq {
     /// `true` approves the document, `false` rejects it.
     approve: bool,
-    /// Required on rejection — shown to the driver so they can re-upload.
+    /// Structured rejection reason. Required on rejection for new callers; see
+    /// [`ReviewReq::resolve_reason`] for how older callers are handled.
+    reason_code: Option<DocumentRejectReason>,
+    /// Free-text elaboration; required when `reason_code` is `OTHER`.
+    reason_note: Option<String>,
+    /// Legacy free-text reason, kept so a client that has not yet been updated
+    /// to send `reason_code` still works.
     reason: Option<String>,
+}
+
+impl ReviewReq {
+    /// Resolve the request into `(reason_code, reason_note)`.
+    ///
+    /// A caller that sends only the legacy `reason` string is treated as
+    /// `OTHER` carrying that text — which is exactly how the migration
+    /// backfilled the rows that already existed. This is what lets the admin UI
+    /// keep working unchanged while it moves over to codes.
+    fn resolve_reason(&self) -> (Option<DocumentRejectReason>, Option<&str>) {
+        match self.reason_code {
+            Some(code) => {
+                let note = self
+                    .reason_note
+                    .as_deref()
+                    .or(self.reason.as_deref())
+                    .filter(|s| !s.trim().is_empty());
+                (Some(code), note)
+            }
+            None => match self.reason.as_deref() {
+                Some(text) if !text.trim().is_empty() => {
+                    (Some(DocumentRejectReason::Other), Some(text))
+                }
+                _ => (None, None),
+            },
+        }
+    }
 }
 
 /// Approve or reject one uploaded document.
@@ -413,27 +493,25 @@ async fn review_document(
     let kind = parse_kind(&kind)?;
     let reviewed_by = acting_admin(&headers)?;
 
-    let status = if body.approve {
-        DocumentReviewStatus::Approved
+    let (status, reason_code, reason_note) = if body.approve {
+        (DocumentReviewStatus::Approved, None, None)
     } else {
-        if body.reason.as_deref().unwrap_or("").trim().is_empty() {
-            return Err(AppError::ValidationError(
-                "a reason is required when rejecting a document".into(),
-            ));
-        }
-        DocumentReviewStatus::Rejected
+        let (code, note) = body.resolve_reason();
+        (DocumentReviewStatus::Rejected, code, note)
     };
 
+    // Errors propagate as themselves rather than being flattened into a 500:
+    // a stale review screen must see 409, and a missing reason must see 400.
     ctx.db
         .review_document(
             kind,
             doc_id,
             status,
             &reviewed_by,
-            body.reason.as_deref(),
+            reason_code,
+            reason_note,
         )
-        .await
-        .map_err(|e| AppError::InternalError(e.to_string()))?;
+        .await?;
     Ok(StatusCode::OK)
 }
 
@@ -471,6 +549,77 @@ async fn driver_readiness(
     Ok(Json(ReadinessResponse {
         ready: blockers.is_empty(),
         blockers,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct UnlockDocumentReq {
+    /// Why the document is being reopened. Optional on the wire, but the whole
+    /// value of the row afterwards is being able to answer "why was this
+    /// verified ID allowed to change".
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct UnlockDocumentResponse {
+    grant_id: i64,
+    granted_at: DateTimeWithTimeZone,
+}
+
+/// Reopen one approved document so the driver can replace it once.
+///
+/// An approved document is frozen against resubmission, and documents with no
+/// expiry — the national ID, the passport, the profile photo, the KRA PIN —
+/// never thaw on their own. This is the only way back for a driver whose
+/// identity document genuinely changed, because an already-reviewed document
+/// cannot be re-reviewed either.
+///
+/// The grant is spent by the next submission, so unlocking permits exactly one
+/// replacement. Unlocking twice is idempotent rather than banking two.
+async fn unlock_document(
+    Path((driver_id, kind, document_type)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Json(body): Json<UnlockDocumentReq>,
+) -> Result<Response, AppError> {
+    let granted_by = acting_admin(&headers)?;
+
+    if !crate::queries::resubmission::is_known_kind(&kind) {
+        return Err(AppError::ValidationError(format!(
+            "unknown document kind '{kind}' (expected DOCUMENT, IDENTITY or \
+             PHOTO)"
+        )));
+    }
+
+    // The driver has to exist before we hand out a grant against them: the FK
+    // would catch it, but as an opaque database error rather than a 404 the
+    // dashboard can show.
+    if ctx
+        .db
+        .get_driver_detail(&driver_id)
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))?
+        .is_none()
+    {
+        return Err(AppError::NotFound("driver not found".into()));
+    }
+
+    let grant = crate::queries::resubmission::grant_unlock(
+        ctx.db.conn(),
+        &driver_id,
+        &kind,
+        &document_type,
+        &granted_by,
+        body.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    )
+    .await
+    .map_err(|e| AppError::InternalError(e.to_string()))?;
+
+    Ok(Json(UnlockDocumentResponse {
+        grant_id: grant.id,
+        granted_at: grant.granted_at,
     })
     .into_response())
 }

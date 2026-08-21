@@ -115,6 +115,35 @@ pub struct Config {
     /// is emitted.
     #[serde(default = "default_discount_variance_percent")]
     pub promotion_variance_tolerance_percent: i64,
+    /// Master switch for driver wallet withdrawals (M-Pesa B2C). Deliberately
+    /// separate from `promotions_enabled`: promotion credits can accrue in
+    /// wallets long before the payout rail is live, and once it is, a Safaricom
+    /// problem should be a withdrawal outage rather than a ride outage.
+    #[serde(default)]
+    pub payouts_enabled: bool,
+    /// Smallest withdrawal in whole KES. Exists because every B2C call carries
+    /// a Safaricom fee, so a floor keeps a KES 20 withdrawal from costing a
+    /// meaningful fraction of itself.
+    #[serde(default = "default_payout_min_kes")]
+    pub payout_min_kes: i64,
+    /// Rolling 24-hour withdrawal ceiling per driver, in whole KES. A blast
+    /// radius limit: if an account is ever compromised, this caps what can
+    /// leave before anyone notices.
+    #[serde(default = "default_payout_daily_cap_kes")]
+    pub payout_daily_cap_kes: i64,
+    /// Unguessable path segment on the B2C result/timeout callbacks.
+    ///
+    /// M-Pesa callbacks carry no signature, so the URL is the only secret. This
+    /// matters far more for money OUT than for the existing STK collection
+    /// callback: a forged "failed" would reverse a wallet debit and let the
+    /// payout be re-sent, and a forged "success" would mark an unpaid
+    /// withdrawal as delivered. Empty disables the callback routes entirely.
+    #[serde(default)]
+    pub mpesa_b2c_callback_token: String,
+    /// How long a payout may sit unresolved before the reconciliation job
+    /// queries M-Pesa for its real outcome.
+    #[serde(default = "default_payout_stale_minutes")]
+    pub payout_stale_after_minutes: i64,
 }
 
 fn default_email_from() -> String {
@@ -142,6 +171,22 @@ fn default_reservation_ttl_minutes() -> i64 {
 
 fn default_discount_variance_percent() -> i64 {
     50
+}
+
+/// KES 100. Roughly two discounted rides' worth of credit, so a driver is not
+/// making trips to withdraw amounts smaller than the transaction costs.
+fn default_payout_min_kes() -> i64 {
+    100
+}
+
+fn default_payout_daily_cap_kes() -> i64 {
+    20_000
+}
+
+/// Safaricom's own queue timeout is minutes, not seconds; ten leaves room for a
+/// slow result callback before we go asking.
+fn default_payout_stale_minutes() -> i64 {
+    10
 }
 
 impl Config {

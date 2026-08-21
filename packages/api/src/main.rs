@@ -36,6 +36,29 @@ use utils::{Result, executor::Executor};
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// A connection string with the password taken out, for logging.
+///
+/// Keeps host, port and database name — the parts that answer "am I on the
+/// database I think I am" — and drops everything between `//` and the `@` that
+/// ends the credentials, which is the only part that must never be logged.
+/// Anything that does not parse as `scheme://credentials@rest` is reported as
+/// `<unparseable>` rather than printed, because a string this function did not
+/// understand is exactly the one that might still hold a password.
+fn redact_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<unparseable>".to_string();
+    };
+    match rest.split_once('@') {
+        Some((credentials, host)) => {
+            let user =
+                credentials.split_once(':').map_or(credentials, |(u, _)| u);
+            format!("{scheme}://{user}:***@{host}")
+        }
+        // No credentials in the URL at all; nothing to hide.
+        None => format!("{scheme}://{rest}"),
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 10)]
 #[allow(clippy::result_large_err)]
 async fn main() -> Result<()> {
@@ -49,6 +72,21 @@ async fn main() -> Result<()> {
     let config = envy::from_env::<config::config::Config>()
         .expect("Error loading config");
     let origin = config.origin.clone();
+
+    // Which database this process is actually on, said out loud at startup.
+    //
+    // `dotenv()` does NOT override a variable already in the environment, and
+    // `envy` reads the environment — so a `DATABASE_URL` exported in the shell
+    // silently beats the one in `.env`, and nothing anywhere said so. A server
+    // answering correctly out of the wrong database looks exactly like a bug
+    // in the code: a campaign created through the admin dashboard is simply
+    // "not found" for the rider, with a clean query returning zero rows.
+    tracing::info!(
+        tag = "startup",
+        database = %redact_credentials(&config.database_url),
+        app_env = %config.app_env,
+        "Connecting to database"
+    );
 
     setup_database(&config).await?;
     // Configure TCP listener and bind
@@ -85,6 +123,20 @@ async fn main() -> Result<()> {
             get(docs::get_profile_photo),
         )
         .route("/mpesa/callback", post(payment::mpesa_callback_url))
+        // B2C outcome callbacks. Public because Safaricom calls them, but the
+        // `{token}` segment is checked in constant time inside the handlers —
+        // M-Pesa signs nothing, so the unguessable URL plus a network allowlist
+        // is the entire defence. This matters more here than on the collection
+        // callback above: a forged failure would reverse a wallet debit and
+        // free the payout to be sent again.
+        .route(
+            "/mpesa/b2c/result/{token}",
+            post(api::api::payouts::b2c_result),
+        )
+        .route(
+            "/mpesa/b2c/timeout/{token}",
+            post(api::api::payouts::b2c_timeout),
+        )
         .with_state(api_ctx.clone());
     public_router = public_router.merge(auth_handlers(api_ctx.clone()));
 
@@ -230,7 +282,12 @@ pub(crate) async fn update_subscriptions(
 
     // Promotion reservation reaper — shares this scheduler rather than
     // spawning a second one. No-op unless promotions are enabled.
-    api::jobs::promotion_reaper::schedule(&scheduler, ctx).await?;
+    api::jobs::promotion_reaper::schedule(&scheduler, ctx.clone()).await?;
+
+    // Payouts whose result callback never arrived. No-op unless payouts are
+    // enabled. This one is not optional once they are: a payout stuck in flight
+    // is a driver whose money is in neither their wallet nor their phone.
+    api::jobs::payout_reconciler::schedule(&scheduler, ctx).await?;
 
     scheduler.start().await?;
 
@@ -281,4 +338,57 @@ pub async fn handler() -> Json<RootResponse> {
 pub struct RootResponse {
     server: &'static str,
     version: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The password must not survive into a log line, whatever shape the URL
+    /// arrives in — this string is printed on every startup.
+    #[test]
+    fn a_password_never_reaches_the_log() {
+        let redacted = redact_credentials(
+            "postgres://postgres:hunter2@127.0.0.1:5432/sit_we_go?schema=public",
+        );
+        assert!(!redacted.contains("hunter2"));
+        assert_eq!(
+            redacted,
+            "postgres://postgres:***@127.0.0.1:5432/sit_we_go?schema=public"
+        );
+    }
+
+    /// The point of logging it at all: two environments have to be
+    /// distinguishable at a glance.
+    #[test]
+    fn host_and_database_survive_so_the_line_is_worth_reading() {
+        let local = redact_credentials(
+            "postgres://postgres:p@127.0.0.1:5432/sit_we_go",
+        );
+        let staging = redact_credentials(
+            "postgres://app:p@db.staging.internal:5432/sitwego",
+        );
+        assert!(local.ends_with("127.0.0.1:5432/sit_we_go"));
+        assert!(staging.ends_with("db.staging.internal:5432/sitwego"));
+        assert_ne!(local, staging);
+    }
+
+    #[test]
+    fn a_url_with_nothing_to_hide_is_left_alone() {
+        assert_eq!(
+            redact_credentials("postgres://127.0.0.1:5432/sit_we_go"),
+            "postgres://127.0.0.1:5432/sit_we_go"
+        );
+    }
+
+    /// A string this function did not understand might still hold a password,
+    /// so it is described rather than printed.
+    #[test]
+    fn anything_unrecognised_is_withheld_rather_than_guessed_at() {
+        assert_eq!(
+            redact_credentials("postgres:hunter2@host"),
+            "<unparseable>"
+        );
+        assert_eq!(redact_credentials(""), "<unparseable>");
+    }
 }

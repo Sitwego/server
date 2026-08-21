@@ -54,6 +54,7 @@ use crate::{
         transform_ride_request_location_data,
     },
     promotions::{
+        DriverFareSplit, RiderFareBreakdown,
         eligibility::RideContext,
         rules::{RejectionReason, normalize_code},
     },
@@ -626,10 +627,22 @@ pub struct RideRequsetResponse {
     /// ride is at full price, whether or not a code was supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion: Option<AppliedPromotion>,
+    /// Why the code the rider typed was refused, when one was typed and
+    /// refused. Absent otherwise — including when no code was sent at all.
+    ///
+    /// Without this the app cannot tell "you booked at full price because you
+    /// entered no code" from "the code you entered was refused", and neither
+    /// can the rider: the booking simply came back at full price. Masked the
+    /// same way `/api/promotions/validate` masks it, so booking does not
+    /// become the code-existence oracle that endpoint is rate-limited to
+    /// prevent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promotion_rejection: Option<RejectionReason>,
 }
 
-/// What the rider app needs to show a discount on the booking screen.
-#[derive(Debug, Clone, Serialize)]
+/// What the rider app needs to show a discount — on the booking screen, and
+/// again on every surface that shows the fare while the ride is in flight.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppliedPromotion {
     pub promotion_id: String,
     pub discount_amount: i64,
@@ -671,7 +684,7 @@ pub async fn send_ride_request(
     };
 
     let stops = validate_stops(data.stops)?;
-    let request = RequestDriver {
+    let mut request = RequestDriver {
         from: data.from,
         to: data.to,
         stops,
@@ -681,6 +694,8 @@ pub async fn send_ride_request(
         vehicle_type: data.vehicle_type,
         radius: data.radius,
         rider_profile: rider_data_info,
+        // Filled in below, once we know whether a discount was reserved.
+        promotion: None,
     };
 
     //Register ride request and get back response channel
@@ -708,7 +723,10 @@ pub async fn send_ride_request(
     // is ours) and before dispatch is enqueued. A promotion that cannot be
     // reserved must never silently downgrade the ride to full price without
     // the rider knowing, so the response says whether one was applied.
-    let promotion = reserve_booking_promotion(
+    let BookingPromotion {
+        applied: promotion,
+        rejected,
+    } = reserve_booking_promotion(
         &ctx,
         &client_id,
         &q.q,
@@ -716,6 +734,20 @@ pub async fn send_ride_request(
         &request,
     )
     .await;
+
+    // Carry the split into dispatch so the offer a driver sees says what the
+    // rider will actually hand over. `request.fare` stays the full fare — it is
+    // the driver's earnings — and the split names the gap as the platform's.
+    // Attaching it here costs nothing: the numbers are already in hand from the
+    // reservation above, so the offer path needs no extra database read.
+    request.promotion = promotion.as_ref().map(|applied| {
+        DriverFareSplit::new(
+            i64::from(request.fare),
+            applied.discount_amount,
+            Some(applied.promotion_id.clone()),
+            false,
+        )
+    });
 
     // Create a dispatch Job
     let dispatch_job = ride_request::DispatchJob {
@@ -753,29 +785,79 @@ pub async fn send_ride_request(
 
     Ok(Json(RideRequsetResponse {
         promotion,
+        promotion_rejection: rejected,
         resp: Some((q.q, " ".to_string())),
     }))
+}
+
+/// What happened to the discount on this booking.
+#[derive(Debug, Default)]
+struct BookingPromotion {
+    /// The reserved discount, if one was.
+    applied: Option<AppliedPromotion>,
+    /// Why the code the rider TYPED was refused. Only ever set when they typed
+    /// one: an auto-apply pass with nothing eligible is not a rejection to
+    /// report, because the rider asked for nothing.
+    ///
+    /// Never set for a fault on our side either — a lookup or reservation that
+    /// errored is not the rider's code being wrong, and telling them it was
+    /// would send them off chasing a code that is perfectly good.
+    rejected: Option<RejectionReason>,
+}
+
+impl BookingPromotion {
+    fn applied(promotion: AppliedPromotion) -> Self {
+        Self {
+            applied: Some(promotion),
+            ..Self::default()
+        }
+    }
+
+    /// A refusal the rider is entitled to hear about, masked exactly as
+    /// `/api/promotions/validate` masks it so that booking cannot be used to
+    /// discover which codes exist.
+    fn rejected(reason: RejectionReason) -> Self {
+        let surfaced = if reason.is_code_existence_leak() {
+            RejectionReason::InvalidCode
+        } else {
+            reason
+        };
+        Self {
+            applied: None,
+            rejected: Some(surfaced),
+        }
+    }
 }
 
 /// Reserves a discount for a booking, if the rider supplied a code and the
 /// subsystem is enabled.
 ///
-/// Returns `None` — meaning "this ride is at full price" — for every failure
-/// mode: no code, feature off, unknown code, ineligible, caps reached, or a
-/// database fault. That is deliberate. A promotion is a marketing nicety; a
-/// booking is the product. Refusing to dispatch a ride because a discount
+/// Never fails the booking — for every failure mode (no code, feature off,
+/// unknown code, ineligible, caps reached, a database fault) the ride goes
+/// ahead at full price. That is deliberate. A promotion is a marketing nicety;
+/// a booking is the product. Refusing to dispatch a ride because a discount
 /// could not be applied would trade a real ride for a discount, which is the
-/// wrong way round. The rejection is logged with its reason, and the response
-/// tells the app no promotion was applied so it can show the true fare.
+/// wrong way round.
+///
+/// What it does do is say WHY, when the rider typed a code and it was refused.
+/// A silent downgrade to full price is indistinguishable from having entered
+/// no code at all, which leaves the rider staring at a price they did not
+/// expect with nothing to act on.
 async fn reserve_booking_promotion(
     ctx: &Arc<APIContext>,
     rider_id: &str,
     ride_id: &str,
     code: Option<&str>,
     request: &RequestDriver,
-) -> Option<AppliedPromotion> {
+) -> BookingPromotion {
     if !ctx.config.promotions_enabled {
-        return None;
+        // A code typed while the subsystem is off is refused as unknown —
+        // the same answer `/api/promotions/validate` gives, so the two cannot
+        // tell the rider different stories about the same code.
+        return match code {
+            Some(_) => BookingPromotion::rejected(RejectionReason::InvalidCode),
+            None => BookingPromotion::default(),
+        };
     }
 
     // The category the rider actually booked. `vehicle_type` carries the
@@ -806,10 +888,14 @@ async fn reserve_booking_promotion(
                     rider_id = %rider_id,
                     ride_id = %ride_id,
                     code = %code,
+                    ride_type = %ride.ride_type,
+                    estimated_fare = ride.estimated_fare,
                     reason = RejectionReason::InvalidCode.as_str(),
                     "Unknown promotion code at booking"
                 );
-                return None;
+                return BookingPromotion::rejected(
+                    RejectionReason::InvalidCode,
+                );
             }
             Err(err) => {
                 tracing::error!(
@@ -819,7 +905,7 @@ async fn reserve_booking_promotion(
                     error = ?err,
                     "Failed to look up promotion; booking continues at full price"
                 );
-                return None;
+                return BookingPromotion::default();
             }
         },
         // No code supplied: fall back to the best auto-apply campaign this
@@ -837,7 +923,7 @@ async fn reserve_booking_promotion(
                 Ok(mut eligible) if !eligible.is_empty() => {
                     eligible.remove(0).promotion
                 }
-                Ok(_) => return None,
+                Ok(_) => return BookingPromotion::default(),
                 Err(err) => {
                     tracing::error!(
                         tag = "promotion_rejected",
@@ -846,7 +932,7 @@ async fn reserve_booking_promotion(
                         error = ?err,
                         "Failed to select an auto-apply promotion; booking continues at full price"
                     );
-                    return None;
+                    return BookingPromotion::default();
                 }
             }
         }
@@ -856,6 +942,12 @@ async fn reserve_booking_promotion(
     // matched to this person after the account is deleted and recreated.
     let (phone_hash, device_id) =
         rider_identity_anchors(&ctx.db, rider_id).await;
+
+    // Kept out of the request so the rejection log below can still name what
+    // the decision was made against, after `ride` has moved into it.
+    let promotion_id = promotion.id.clone();
+    let ride_type = ride.ride_type.clone();
+    let estimated_fare = ride.estimated_fare;
 
     let reservation_request = ReservationRequest {
         promotion_id: promotion.id.clone(),
@@ -882,22 +974,34 @@ async fn reserve_booking_promotion(
                 discount = reservation.discount,
                 "Promotion reserved for booking"
             );
-            Some(AppliedPromotion {
+            BookingPromotion::applied(AppliedPromotion {
                 promotion_id: reservation.promotion_id,
                 discount_amount: reservation.discount,
                 discounted_fare: reservation.discounted_fare,
             })
         }
         Ok(ReservationOutcome::Rejected(reason)) => {
+            // The UNMASKED reason, and the inputs it was judged against — this
+            // log is the only place that can answer "why did my campaign not
+            // apply", and the answer is usually in the fare or the category
+            // rather than in the code itself.
             tracing::info!(
                 tag = "promotion_rejected",
                 rider_id = %rider_id,
                 ride_id = %ride_id,
+                promotion_id = %promotion_id,
                 code = %logged_code,
+                ride_type = %ride_type,
+                estimated_fare = estimated_fare,
                 reason = reason.as_str(),
                 "Promotion refused at booking"
             );
-            None
+            // An auto-apply pick the rider never asked for is not their
+            // problem to hear about; a code they typed is.
+            match code {
+                Some(_) => BookingPromotion::rejected(reason),
+                None => BookingPromotion::default(),
+            }
         }
         Err(err) => {
             tracing::error!(
@@ -907,7 +1011,7 @@ async fn reserve_booking_promotion(
                 error = ?err,
                 "Failed to reserve promotion; booking continues at full price"
             );
-            None
+            BookingPromotion::default()
         }
     }
 }
@@ -1538,6 +1642,13 @@ pub struct AcceptedRideResp {
     /// Pickup fare (KES) locked for this driver's approach leg. 0 when the
     /// approach is under the free threshold or pricing was unavailable.
     pub pickup_fare: i32,
+    /// Present when the platform is funding part of this ride. Repeated here
+    /// rather than left to the offer payload because a driver may accept from
+    /// a notification that arrived before the discount was attached, or from a
+    /// build that ignores it — this is the last point before they start
+    /// driving toward a rider who is expecting to pay less.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<DriverFareSplit>,
 }
 // #[axum_macros::debug_handler]
 pub async fn accept_ride_request(
@@ -1739,10 +1850,18 @@ pub async fn accept_ride_request(
                     AppError::InternalError(err.to_string())
                 })?;
 
+            let promotion = discount_on_accepted_ride(
+                &ctx,
+                &ride_id.0,
+                requested_ride.fare,
+            )
+            .await;
+
             Ok(Json(AcceptedRideResp {
                 pickup_location,
                 polyline,
                 pickup_fare,
+                promotion,
             }))
         }
         Err(err) => {
@@ -1783,10 +1902,14 @@ pub async fn accept_ride_request(
                                 .to_string(),
                         )
                     })?;
+                let promotion =
+                    discount_on_accepted_ride(&ctx, &ride_id.0, ride.fare)
+                        .await;
                 return Ok(Json(AcceptedRideResp {
                     pickup_location,
                     polyline,
                     pickup_fare,
+                    promotion,
                 }));
             }
 
@@ -1804,6 +1927,140 @@ pub async fn accept_ride_request(
     }
 }
 
+/// The discount on a ride a driver has just accepted, or `None` for the
+/// ordinary full-price ride.
+///
+/// Never returns an error. A driver has already committed to this trip by the
+/// time this runs, and failing the accept because a discount could not be
+/// priced would cost a real ride to protect a marketing figure. On failure the
+/// driver simply sees no discount, which is the safe direction: they collect
+/// the full fare and the settlement still credits them correctly.
+async fn discount_on_accepted_ride(
+    ctx: &Arc<APIContext>,
+    ride_id: &str,
+    agreed_fare: rust_decimal::Decimal,
+) -> Option<DriverFareSplit> {
+    if !ctx.config.promotions_enabled {
+        return None;
+    }
+
+    ctx.db
+        .driver_fare_split(
+            ride_id,
+            agreed_fare.trunc().to_i64().unwrap_or_default(),
+            true,
+            ctx.config.promotion_variance_tolerance_percent,
+        )
+        .await
+        .inspect_err(|err| {
+            tracing::error!(
+                tag = "driver_fare_split",
+                ride_id = %ride_id,
+                error = ?err,
+                "Could not price the discount for an accepted ride"
+            );
+        })
+        .ok()
+        // Only attach it when it says something the fare alone does not.
+        .filter(DriverFareSplit::is_discounted)
+}
+
+/// GET /api/rides/{ride_id}/driver-fare-breakdown
+///
+/// What the driver should collect in cash and what they will earn. This is the
+/// authority for the "collect cash" screen: the offer payload can be stale by
+/// the time the trip ends, because adding a stop reprices the ride and moves
+/// both numbers.
+///
+/// Answers for every ride, discounted or not, so the driver app renders one
+/// layout and never has to decide what a missing discount means.
+pub async fn get_driver_fare_breakdown(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(caller_id): Extension<String>,
+    Path(ride_id): Path<RideId>,
+) -> Result<Json<DriverFareSplit>, AppError> {
+    let ride_request = ctx
+        .db
+        .get_ride_request_by_id(&ride_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .ok_or_else(|| {
+            AppError::NotFound("Ride request not found".to_string())
+        })?;
+
+    // Driver-only, not merely participant-only: `you_earn` is the driver's
+    // income and the rider has no business reading it. The rider's view of the
+    // same discount is on their own ride-details endpoint.
+    if ride_request.driver_id != caller_id {
+        return Err(AppError::Unauthorized(
+            "Only the driver on this ride can read its fare breakdown"
+                .to_string(),
+        ));
+    }
+
+    let split = ctx
+        .db
+        .driver_fare_split(
+            &ride_id.0,
+            ride_request.fare.trunc().to_i64().unwrap_or_default(),
+            ctx.config.promotions_enabled,
+            ctx.config.promotion_variance_tolerance_percent,
+        )
+        .await?;
+
+    Ok(Json(split))
+}
+
+/// GET /api/rides/{ride_id}/rider-fare-breakdown
+///
+/// What the rider owes, and the discount that got them there. The rider's
+/// counterpart to `driver-fare-breakdown`, and deliberately backed by the same
+/// query: the fare snapshots behind `/fare` and `/fare/history` describe how
+/// the fare was *computed* and settlement never writes to them, so they cannot
+/// answer who pays it.
+///
+/// This is what the rating screen reads. It is the last number a rider sees
+/// for the ride, it is the one they hand cash against, and the driver is now
+/// reading the same arithmetic from the endpoint above.
+///
+/// Answers for every ride, discounted or not, so the app renders one layout.
+pub async fn get_rider_fare_breakdown(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(caller_id): Extension<String>,
+    Path(ride_id): Path<RideId>,
+) -> Result<Json<RiderFareBreakdown>, AppError> {
+    let ride_request = ctx
+        .db
+        .get_ride_request_by_id(&ride_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .ok_or_else(|| {
+            AppError::NotFound("Ride request not found".to_string())
+        })?;
+
+    // Rider-only, mirroring the driver route. Their own fare is theirs to
+    // read; the driver's earnings are not, and the two are different fields on
+    // the same underlying split.
+    if ride_request.customer_id != caller_id {
+        return Err(AppError::Unauthorized(
+            "Only the rider on this ride can read its fare breakdown"
+                .to_string(),
+        ));
+    }
+
+    let split = ctx
+        .db
+        .driver_fare_split(
+            &ride_id.0,
+            ride_request.fare.trunc().to_i64().unwrap_or_default(),
+            ctx.config.promotions_enabled,
+            ctx.config.promotion_variance_tolerance_percent,
+        )
+        .await?;
+
+    Ok(Json(RiderFareBreakdown::from(split)))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AcceptedRideData {
     pub ride_id: RideId,
@@ -1814,7 +2071,16 @@ pub struct GetAcceptedRideByDriverResp {
     pub id: String,
     pub driver_id: DriverId,
     pub customer_id: String,
+    /// The FULL, undiscounted fare, and it stays that way: the driver app
+    /// reads this same field, and D1 says a promotion never reduces what the
+    /// driver is paid. Rider-facing surfaces must render `promotion`
+    /// (below) when it is present rather than this.
     pub fare: sea_orm::prelude::Decimal,
+    /// Present only while a promotion is reserved (or settled) against this
+    /// ride. `discounted_fare` is what the RIDER pays; the gap is funded by
+    /// the platform, not taken off the driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion: Option<AppliedPromotion>,
     pub request_status: RideRequestStatus,
     pub estimated_distance_to_pickup: Option<f64>,
     pub estimated_duration_to_pickup: Option<i32>,
@@ -1912,11 +2178,52 @@ pub async fn get_accepted_ride_by_driver(
         let contact = deserialize_data_from_slice(&buffer)
             .map_err(|error| AppError::InternalError(error.to_string()))?;
 
+        // A discount reserved at booking has to keep showing for the whole
+        // ride, not just on the booking sheet. `ride_requests.fare` above is
+        // the full price (the driver reads it), and the `ride` row does not
+        // carry the discount until settlement at completion — so mid-ride the
+        // reservation is the only place the rider's real fare can come from.
+        let promotion = if ctx.config.promotions_enabled {
+            ctx.db
+                .find_reservation_for_ride(&ride_model.id)
+                .await
+                .unwrap_or_else(|err| {
+                    // A discount is not worth failing the ride screen over;
+                    // the rider sees full price, which is the safe direction.
+                    tracing::error!(
+                        tag = "promotion_lookup_failed",
+                        ride_id = %ride_model.id,
+                        error = ?err,
+                        "Could not load the reservation for an accepted ride"
+                    );
+                    None
+                })
+                .map(|redemption| {
+                    // Settled rides carry the final figure; in-flight ones
+                    // only have the estimate reserved at booking.
+                    let discount = redemption
+                        .final_discount
+                        .unwrap_or(redemption.estimated_discount);
+                    AppliedPromotion {
+                        promotion_id: redemption.promotion_id,
+                        discount_amount: discount,
+                        discounted_fare: (ride_model.fare
+                            - rust_decimal::Decimal::from(discount))
+                        .trunc()
+                        .to_i64()
+                        .unwrap_or_default(),
+                    }
+                })
+        } else {
+            None
+        };
+
         let res = GetAcceptedRideByDriverResp {
             id: ride_model.id,
             driver_id: DriverId(ride_model.driver_id),
             customer_id: ride_model.customer_id,
             fare: ride_model.fare,
+            promotion,
             request_status: ride_model.request_status,
             estimated_distance_to_pickup: ride_model
                 .estimated_distance_to_pickup,
@@ -2150,6 +2457,21 @@ pub async fn end_ride(
                     ride_id = %ride_id.0,
                     promotion_id = %settlement.promotion_id,
                     "Discount clamped to reserved estimate after fare moved"
+                );
+            }
+            // F5: the offer reached past what this fare could absorb. The
+            // campaign is only charged what it actually gave, so the budget is
+            // right — but a campaign that keeps landing here is priced for
+            // rides it is not getting, and that is invisible from spend alone.
+            if settlement.fare_clamped_remainder > 0 {
+                tracing::warn!(
+                    tag = "promotion_fare_clamped",
+                    ride_id = %ride_id.0,
+                    promotion_id = %settlement.promotion_id,
+                    subtotal = settlement.original_fare,
+                    discount_given = settlement.discount,
+                    remainder = settlement.fare_clamped_remainder,
+                    "Discount exceeded the fare; the excess was not spendable"
                 );
             }
         }
@@ -2970,5 +3292,57 @@ mod tests {
             ),
             (Some(10.0), Some(RideNotificationState::DriverArrived))
         );
+    }
+
+    /// A rider whose code was refused for something they can act on is told
+    /// what it was. Covers the masking rule only — that the booking path
+    /// reaches this for a typed code and not for an auto-apply pick is
+    /// wiring, and is not exercised here.
+    #[test]
+    fn a_reason_the_rider_can_act_on_reaches_them() {
+        let refused = BookingPromotion::rejected(RejectionReason::BelowMinFare);
+        assert_eq!(refused.rejected, Some(RejectionReason::BelowMinFare));
+        assert!(refused.applied.is_none());
+
+        let refused =
+            BookingPromotion::rejected(RejectionReason::RiderLimitReached);
+        assert_eq!(refused.rejected, Some(RejectionReason::RiderLimitReached));
+    }
+
+    /// A reason that would confirm a guessed code names a real campaign is
+    /// flattened to INVALID_CODE, exactly as `/api/promotions/validate` does
+    /// it. Booking is not rate-limited the way that endpoint is, so if it
+    /// answered honestly here it would be the cheaper oracle of the two.
+    #[test]
+    fn a_reason_that_would_confirm_a_guess_is_flattened() {
+        for leaky in [
+            RejectionReason::NotActive,
+            RejectionReason::NotStarted,
+            RejectionReason::Expired,
+            RejectionReason::Exhausted,
+        ] {
+            assert_eq!(
+                BookingPromotion::rejected(leaky).rejected,
+                Some(RejectionReason::InvalidCode),
+                "{leaky:?} names a campaign that exists"
+            );
+        }
+    }
+
+    /// The two silent cases stay silent: a booking that got its discount, and
+    /// one where the rider asked for nothing.
+    #[test]
+    fn nothing_to_report_reports_nothing() {
+        let applied = BookingPromotion::applied(AppliedPromotion {
+            promotion_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+            discount_amount: 50,
+            discounted_fare: 350,
+        });
+        assert!(applied.rejected.is_none());
+        assert!(applied.applied.is_some());
+
+        let untouched = BookingPromotion::default();
+        assert!(untouched.rejected.is_none());
+        assert!(untouched.applied.is_none());
     }
 }

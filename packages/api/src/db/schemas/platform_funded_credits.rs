@@ -43,10 +43,19 @@ pub struct Model {
     pub settled_at: Option<DateTimeWithTimeZone>,
 }
 
-/// How the credit has been discharged. v1 applies it directly against
-/// `subscriptions.amount_due` in the settlement transaction, so rows are
-/// written straight to `AppliedToSubscription`; `Pending` exists for the case
-/// where a driver has no active subscription row to offset yet.
+/// How the credit has been discharged.
+///
+/// Settlement pays the credit into the driver's wallet, so new rows are always
+/// written as `CreditedToWallet` — [`credit_wallet`] get-or-creates the wallet,
+/// so there is no driver it can fail to reach.
+///
+/// `AppliedToSubscription` is the superseded v1 behaviour, kept so historical
+/// rows still parse: it offset `subscriptions.amount_due`, which paid drivers
+/// in cheaper invoices rather than money and paid nothing at all to drivers
+/// with no subscription row, suspended billing, or an active free trial.
+/// `Pending` was that model's dead letter and nothing ever drained it.
+///
+/// [`credit_wallet`]: crate::queries::wallet::credit_wallet
 #[derive(
     Serialize,
     Deserialize,
@@ -73,6 +82,8 @@ pub enum CreditSettlementState {
     Pending,
     #[sea_orm(string_value = "applied_to_subscription")]
     AppliedToSubscription,
+    #[sea_orm(string_value = "credited_to_wallet")]
+    CreditedToWallet,
     #[sea_orm(string_value = "written_off")]
     WrittenOff,
 }

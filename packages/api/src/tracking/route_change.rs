@@ -31,7 +31,11 @@ impl Polyline {
             )
             .unwrap();
 
-        let mut min_distance_sq = f64::MAX;
+        // `<f64>::MAX`, not `f64::MAX`: the bare path resolves to the
+        // deprecated `std::f64::MAX` module constant, which fails CI's
+        // `-D warnings`. The angle brackets force the inherent associated
+        // constant on the primitive.
+        let mut min_distance_sq = <f64>::MAX;
         let mut closest_point = self.points[*nearest[0].1]; // nearest vertex
 
         for &(_, idx) in nearest.iter() {
@@ -100,19 +104,13 @@ impl Polyline {
             param = dot / len_sq;
         }
 
-        let xx;
-        let yy;
-
-        if param < 0.0 {
-            xx = x1;
-            yy = y1;
+        let (xx, yy) = if param < 0.0 {
+            (x1, y1)
         } else if param > 1.0 {
-            xx = x2;
-            yy = y2;
+            (x2, y2)
         } else {
-            xx = x1 + param * c;
-            yy = y1 + param * d;
-        }
+            (x1 + param * c, y1 + param * d)
+        };
 
         GeoPoint {
             lat: Latitude(yy),

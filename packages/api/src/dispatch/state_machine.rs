@@ -40,6 +40,7 @@ use crate::{
     },
     dispatch::dispatch::DriverPoolManager,
     helper::{create_bucket_key, ttl_to_datetime},
+    promotions::DriverFareSplit,
     queries::{
         driver_stats::DriverStatsQueries, drivers::DriverQueries,
         get_fair_estimates::GetFairEstimates, ride::RideQueries,
@@ -57,7 +58,15 @@ pub struct RideRequestNotification {
     /// apps ignore this JSON field, so it's backward compatible.
     #[serde(default)]
     stops: Vec<RequestRideData>,
+    /// What the DRIVER earns. Unchanged by any discount — that is invariant D1
+    /// — so a driver app that predates `promotion` below still shows the right
+    /// earnings figure and behaves exactly as it did before.
     fare: i32,
+    /// Present when the platform is funding part of this ride. Without it the
+    /// driver arrives expecting `fare` in cash while the rider has been
+    /// promised less, and neither can settle the argument at the roadside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promotion: Option<DriverFareSplit>,
     distance: f64,
     vc: Option<VehicleCategory>,
     duration: i32,
@@ -517,6 +526,7 @@ impl DispatchStateMachine {
             to: self.ride_request.to.clone(),
             stops: self.ride_request.stops.clone(),
             fare: self.ride_request.fare,
+            promotion: self.ride_request.promotion.clone(),
             distance: ride_dx,
             vc: Some(result.vehicle_category),
             duration: ride_dt as i32,

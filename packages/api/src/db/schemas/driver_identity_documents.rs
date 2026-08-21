@@ -1,7 +1,7 @@
 use sea_orm::entity::prelude::*;
 use serde::Serialize;
 
-use super::docs::DocumentReviewStatus;
+use super::docs::{DocumentRejectReason, DocumentReviewStatus};
 
 #[derive(
     Clone, Debug, Default, PartialEq, Eq, DeriveEntityModel, Serialize,
@@ -34,9 +34,16 @@ pub struct Model {
     pub reviewed_by: Option<String>,
     #[sea_orm(nullable)]
     pub reviewed_at: Option<DateTimeWithTimeZone>,
-    /// Reason shown to the driver when a document is rejected.
+    /// Legacy free-text reason, still written alongside the code so existing
+    /// readers keep working; new code should prefer `reason_code`.
     #[sea_orm(column_type = "Text", nullable)]
     pub reject_reason: Option<String>,
+    /// Structured rejection reason; a DB CHECK guarantees it is set whenever
+    /// `review_status` is `Rejected`.
+    #[sea_orm(nullable)]
+    pub reason_code: Option<DocumentRejectReason>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub reason_note: Option<String>,
     #[sea_orm(
         column_type = "TimestampWithTimeZone",
         default_value = "CURRENT_TIMESTAMP"

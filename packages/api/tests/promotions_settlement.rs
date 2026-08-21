@@ -16,13 +16,81 @@ use api::queries::promotions::{
 use api::schemas::platform_funded_credits::{self, CreditSettlementState};
 use api::schemas::promotion_redemptions::{RedemptionState, ReleaseReason};
 use api::schemas::promotions::{PromotionChannel, PromotionDiscountType};
+use api::schemas::wallet_transactions;
 use common::{
-    PromotionSpec, connect, promotion, seed_promotion, seed_ride,
+    PromotionSpec, connect, promotion, seed_driver, seed_promotion, seed_ride,
     seed_ride_request, seed_rider,
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use db_store::Database;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter,
+    Statement,
+};
 
 const PICKUP: (f64, f64) = (-1.286389, 36.817223);
+
+/// Gives a driver a paid subscription carrying `amount_due`, so a test can show
+/// that settlement does not touch it. `plan_id` is left null — nothing under
+/// test reads the plan, and picking one would couple these tests to the seed
+/// data in `20250306211900_sub_plans.sql`.
+async fn seed_subscription(db: &Database, driver_id: &str, amount_due: i64) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO subscriptions
+                (id, driver_id, amount_due, is_plan_active, is_on_free_trial)
+            VALUES ($1, $2, $3, TRUE, FALSE)
+            ON CONFLICT (driver_id) DO UPDATE SET amount_due = $3
+            "#,
+            [
+                utils::gen_strings::ulid_string().into(),
+                driver_id.into(),
+                amount_due.into(),
+            ],
+        ))
+        .await
+        .expect("seed subscription");
+}
+
+/// A driver mid-free-trial: the accrual job skips these entirely, which is why
+/// the old bill-offset model paid them nothing.
+async fn seed_free_trial_subscription(db: &Database, driver_id: &str) {
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            INSERT INTO subscriptions
+                (id, driver_id, amount_due, is_plan_active, is_on_free_trial,
+                 free_trial_end_date)
+            VALUES ($1, $2, 0, TRUE, TRUE, NOW() + INTERVAL '30 days')
+            ON CONFLICT (driver_id) DO UPDATE SET is_on_free_trial = TRUE
+            "#,
+            [utils::gen_strings::ulid_string().into(), driver_id.into()],
+        ))
+        .await
+        .expect("seed free-trial subscription");
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct AmountDue {
+    amount_due: Option<sea_orm::prelude::Decimal>,
+}
+
+async fn subscription_amount_due(db: &Database, driver_id: &str) -> String {
+    use sea_orm::FromQueryResult;
+    AmountDue::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT amount_due FROM subscriptions WHERE driver_id = $1",
+        [driver_id.into()],
+    ))
+    .one(db.conn())
+    .await
+    .expect("read amount_due")
+    .and_then(|r| r.amount_due)
+    .map(|d| d.trunc().to_string())
+    .unwrap_or_else(|| "none".to_string())
+}
 /// Matches the production default (`promotion_variance_tolerance_percent`).
 const TOLERANCE: i64 = 50;
 
@@ -46,7 +114,9 @@ async fn completed_discounted_ride(
     actual_fare: i64,
 ) -> (String, String, String) {
     let rider = seed_rider(db).await;
-    let driver = seed_rider(db).await;
+    // A real `driver` row, not just a profile: settlement now credits the
+    // driver's wallet, and `driver_wallets` FKs `driver(id)`.
+    let driver = seed_driver(db).await;
     let ride_id =
         seed_ride_request(db, &rider, &driver, actual_fare, "Completed").await;
 
@@ -129,10 +199,93 @@ async fn d1_driver_is_paid_the_full_fare() {
     assert_eq!(credit.driver_id, driver);
     assert_eq!(
         credit.settlement_state,
-        // No subscription row for this seeded driver, so the credit stays
-        // owed rather than silently vanishing.
-        CreditSettlementState::Pending
+        CreditSettlementState::CreditedToWallet
     );
+
+    // And the money is actually in the driver's hands-to-be. This seeded driver
+    // has no subscription row at all — under the old bill-offset model that was
+    // precisely the case that paid them nothing, leaving the credit `pending`
+    // in a state no code ever read again.
+    let txn = wallet_transactions::Entity::find()
+        .filter(wallet_transactions::Column::Reference.eq("promotion_credit"))
+        .filter(wallet_transactions::Column::ReferenceId.eq(ride_id.clone()))
+        .one(db.conn())
+        .await
+        .expect("load wallet txn")
+        .expect("the platform's share must reach the driver's wallet");
+    assert_eq!(txn.amount.trunc().to_string(), "50");
+    assert_eq!(txn.driver_id, driver);
+    assert_eq!(
+        txn.balance_after.trunc().to_string(),
+        "50",
+        "the credit should be the driver's whole balance on a fresh wallet"
+    );
+}
+
+/// Settling a discounted ride must not touch what the driver owes us.
+///
+/// This is the regression guard on the whole change: paying a driver by
+/// shrinking their subscription bill is not paying them, and if `amount_due`
+/// ever moves again during settlement, someone has reinstated that model.
+#[tokio::test]
+async fn settlement_leaves_the_subscription_balance_alone() {
+    let db = connect().await;
+    let promo_id = seed_promotion(&db, PromotionSpec::default()).await;
+    let (ride_id, _rider, driver) =
+        completed_discounted_ride(&db, &promo_id, 400, 400).await;
+
+    seed_subscription(&db, &driver, 3_000).await;
+
+    db.settle_redemption(&ride_id, TOLERANCE)
+        .await
+        .expect("settle")
+        .expect("a discounted ride must settle");
+
+    let due = subscription_amount_due(&db, &driver).await;
+    assert_eq!(
+        due, "3000",
+        "settlement moved amount_due; the driver is being paid in invoices again"
+    );
+
+    // The money went somewhere — just not there.
+    let txn = wallet_transactions::Entity::find()
+        .filter(wallet_transactions::Column::Reference.eq("promotion_credit"))
+        .filter(wallet_transactions::Column::ReferenceId.eq(ride_id))
+        .one(db.conn())
+        .await
+        .expect("load wallet txn")
+        .expect("credit must exist");
+    assert_eq!(txn.amount.trunc().to_string(), "50");
+}
+
+/// A driver on an active free trial is still owed the platform's share.
+///
+/// Under the bill-offset model this driver was invisible: the nightly accrual
+/// skips free-trial subscriptions entirely, so a credit netted off `amount_due`
+/// was never billed against and never became anything.
+#[tokio::test]
+async fn a_free_trial_driver_is_paid_the_same_as_anyone_else() {
+    let db = connect().await;
+    let promo_id = seed_promotion(&db, PromotionSpec::default()).await;
+    let (ride_id, _rider, driver) =
+        completed_discounted_ride(&db, &promo_id, 400, 400).await;
+
+    seed_free_trial_subscription(&db, &driver).await;
+
+    db.settle_redemption(&ride_id, TOLERANCE)
+        .await
+        .expect("settle")
+        .expect("a discounted ride must settle");
+
+    let txn = wallet_transactions::Entity::find()
+        .filter(wallet_transactions::Column::Reference.eq("promotion_credit"))
+        .filter(wallet_transactions::Column::ReferenceId.eq(ride_id))
+        .one(db.conn())
+        .await
+        .expect("load wallet txn")
+        .expect("a free-trial driver must be paid too");
+    assert_eq!(txn.amount.trunc().to_string(), "50");
+    assert_eq!(txn.driver_id, driver);
 }
 
 #[tokio::test]

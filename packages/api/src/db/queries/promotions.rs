@@ -13,11 +13,16 @@ use sea_orm::{
     ActiveEnum, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction,
     DbBackend, EntityTrait, FromQueryResult, IsolationLevel, PaginatorTrait,
     QueryFilter, QuerySelect, Statement, TransactionTrait, Value,
+    prelude::DateTimeWithTimeZone,
 };
 use utils::{Result, gen_strings::ulid_string};
 
+use crate::promotions::DriverFareSplit;
 use crate::promotions::eligibility::{self, RideContext, RiderFacts};
-use crate::promotions::rules::{RejectionReason, compute_discount};
+use crate::promotions::rules::{
+    Money, RejectionReason, SettlementQuote, settlement_discount,
+};
+use crate::queries::ride_fare::ride_subtotal;
 use crate::schemas::platform_funded_credits::{self, CreditSettlementState};
 use crate::schemas::promotion_redemptions::{
     self, RedemptionState, ReleaseReason,
@@ -194,8 +199,24 @@ pub trait PromotionQueries {
         variance_tolerance_percent: i64,
     ) -> impl std::future::Future<Output = Result<Option<Settlement>, AppError>> + Send;
 
-    /// Campaigns this rider could actually use for the described ride,
-    /// best-value first.
+    /// What the driver should collect and what they will earn, for a ride at
+    /// any point in its life.
+    ///
+    /// `agreed_fare` is the full price from `ride_requests.fare`, used until a
+    /// `ride` row exists (it is only created at trip start). Never returns
+    /// `None`: a ride with no discount answers "collect what you earn", so the
+    /// driver app renders one layout for every ride rather than branching on
+    /// absence.
+    fn driver_fare_split(
+        &self,
+        ride_id: &str,
+        agreed_fare: Money,
+        promotions_enabled: bool,
+        variance_tolerance_percent: i64,
+    ) -> impl std::future::Future<Output = Result<DriverFareSplit, AppError>> + Send;
+
+    /// Campaigns this rider could actually use for the described ride, in the
+    /// order defined by [`EligiblePromotion::rank`] — best value first.
     ///
     /// Only returns promotions that pass the FULL eligibility check, so the
     /// Offers screen never shows a code the booking would then refuse — and,
@@ -221,6 +242,48 @@ pub struct EligiblePromotion {
     pub discount: i64,
 }
 
+impl EligiblePromotion {
+    /// Total order over offers, best first. Sorting by discount alone is not
+    /// enough: two campaigns worth the same amount left the winner to whatever
+    /// order Postgres returned the rows in — `sort_by_key` is stable and the
+    /// candidate query has no `ORDER BY` — which meant the campaign that
+    /// actually spent was luck, and an operator watching a new campaign sit at
+    /// zero redemptions had no way to explain it.
+    ///
+    /// Being a TOTAL order is the point: `code` is `UNIQUE`, so no two offers
+    /// can compare equal and the result does not depend on the order the rows
+    /// arrived in. That is what makes an `ORDER BY` on the query unnecessary
+    /// rather than merely redundant.
+    ///
+    /// After the discount, the tie-breaks are:
+    ///
+    /// 1. **soonest `valid_until`** — use it or lose it. Budget that expires
+    ///    on Saturday should be spent before budget that expires next month.
+    /// 2. **newest `created_at`** — of two campaigns ending together, the one
+    ///    the operator set up most recently is the one they meant to run.
+    /// 3. **`code`** — nothing left to distinguish them by, and an arbitrary
+    ///    but *fixed* answer beats an arbitrary and varying one.
+    ///
+    /// Returned as owned values because `sort_by_key` cannot borrow from the
+    /// element; the clones are two timestamps and a short string per offer,
+    /// over a list that is at most the number of live campaigns.
+    pub fn rank(
+        &self,
+    ) -> (
+        std::cmp::Reverse<i64>,
+        DateTimeWithTimeZone,
+        std::cmp::Reverse<DateTimeWithTimeZone>,
+        String,
+    ) {
+        (
+            std::cmp::Reverse(self.discount),
+            self.promotion.valid_until,
+            std::cmp::Reverse(self.promotion.created_at),
+            self.promotion.code.clone(),
+        )
+    }
+}
+
 /// The result of settling one discounted ride.
 #[derive(Debug, Clone)]
 pub struct Settlement {
@@ -234,6 +297,10 @@ pub struct Settlement {
     /// True when the discount was clamped back to the reserved estimate
     /// because the fare moved further than the variance tolerance allows.
     pub variance_clamped: bool,
+    /// **F5** — discount the fare could not absorb. See
+    /// [`SettlementQuote::fare_clamped_remainder`]; carried out of settlement
+    /// so `end_ride` can log it rather than dropping it on the floor.
+    pub fare_clamped_remainder: i64,
 }
 
 impl PromotionQueries for Database {
@@ -406,8 +473,9 @@ impl PromotionQueries for Database {
         }
 
         // Best value first, so the Offers screen leads with the best deal and
-        // auto-apply can simply take the head.
-        eligible.sort_by_key(|e| std::cmp::Reverse(e.discount));
+        // auto-apply can simply take the head. See `rank` for how a tie
+        // between two equally valuable campaigns is settled.
+        eligible.sort_by_key(EligiblePromotion::rank);
         Ok(eligible)
     }
 
@@ -440,6 +508,108 @@ impl PromotionQueries for Database {
             .await
             .map_err(|err| AppError::DatabaseError(err.to_string()))
     }
+
+    async fn driver_fare_split(
+        &self,
+        ride_id: &str,
+        agreed_fare: Money,
+        promotions_enabled: bool,
+        variance_tolerance_percent: i64,
+    ) -> Result<DriverFareSplit, AppError> {
+        // The `ride` row only exists from trip start onwards; before that the
+        // agreed fare from the request is all there is.
+        let ride = ride::Entity::find_by_id(ride_id.to_string())
+            .one(self.conn())
+            .await
+            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+        // A settled ride is settled, whatever the feature flag says now. The
+        // split was already booked and the rider was already charged the
+        // discounted amount, so reporting full price here because someone
+        // turned promotions off would send the driver to collect money the
+        // rider does not owe.
+        if let Some(ride) = &ride
+            && ride.original_fare.is_some()
+        {
+            return Ok(DriverFareSplit::new(
+                whole_kes(ride.driver_fare()),
+                whole_kes(Some(ride.discount_amount)),
+                ride.promotion_id.clone(),
+                true,
+            ));
+        }
+
+        // Nothing has been discounted yet, so the fare on either row is still
+        // the full price. **F2**: quote against the post-surcharge subtotal,
+        // which is what the rider is actually being asked for. Reading
+        // `ride.fare` here would quote a base that excludes the waiting charge
+        // the driver has already earned, and the driver would then collect the
+        // discount off the wrong number at the roadside.
+        let live_fare = match ride.as_ref() {
+            Some(r) => ride_subtotal(self.conn(), r).await?,
+            // No ride row yet: the trip has not started, so no surcharge can
+            // have accrued and the agreed fare is the whole story.
+            None => agreed_fare,
+        };
+        let live_fare = if live_fare > 0 {
+            live_fare
+        } else {
+            agreed_fare
+        };
+
+        if !promotions_enabled {
+            // With the flag off `end_ride` will not settle, so this ride is
+            // going to complete at full price no matter what is reserved
+            // against it. Quote what will actually happen.
+            return Ok(DriverFareSplit::full_price(live_fare, false));
+        }
+
+        let Some(redemption) = self.find_reservation_for_ride(ride_id).await?
+        else {
+            return Ok(DriverFareSplit::full_price(live_fare, false));
+        };
+
+        let promo =
+            promotions::Entity::find_by_id(redemption.promotion_id.to_owned())
+                .one(self.conn())
+                .await
+                .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+
+        let Some(promo) = promo else {
+            // A reservation whose campaign has vanished cannot be priced.
+            // Full price is the safe answer: it errs toward the driver.
+            tracing::error!(
+                tag = "driver_fare_split",
+                ride_id = %ride_id,
+                promotion_id = %redemption.promotion_id,
+                "Reservation references a promotion that no longer exists"
+            );
+            return Ok(DriverFareSplit::full_price(live_fare, false));
+        };
+
+        // The same function settlement will run, against the same fare, so the
+        // figure the driver quotes at the roadside is the one that gets booked.
+        let quote = settlement_discount(
+            &promo.rules(),
+            redemption.estimated_discount,
+            live_fare,
+            variance_tolerance_percent,
+        );
+
+        Ok(DriverFareSplit::new(
+            live_fare,
+            quote.discount,
+            Some(promo.id),
+            false,
+        ))
+    }
+}
+
+/// Decimal KES to whole KES, truncating. Money in this subsystem is whole
+/// shillings; the fare columns are NUMERIC only because their neighbours are.
+fn whole_kes(value: Option<sea_orm::prelude::Decimal>) -> Money {
+    use num_traits::ToPrimitive;
+    value.and_then(|v| v.trunc().to_i64()).unwrap_or(0)
 }
 
 /// The reservation transaction body. Split out of the trait method so the
@@ -602,38 +772,42 @@ async fn settle_in_txn(
         return Ok(None);
     };
 
-    // `ride.fare` still holds the full fare: nothing before settlement writes a
-    // discount to it. Whatever it says now — including any mid-trip detour or
-    // waiting charge added since booking — is what the driver earns.
-    let original_fare = ride
-        .fare
-        .and_then(|f| f.trunc().to_string().parse::<i64>().ok())
-        .unwrap_or(0);
+    // **F2** — settle against the post-surcharge SUBTOTAL, not `ride.fare`.
+    //
+    // This used to read `ride.fare` and a comment here claimed it carried "any
+    // mid-trip detour or waiting charge added since booking". Only half of that
+    // was true: the detour reprice writes `ride.fare`, but a waiting charge
+    // reaches `ride_fare.components` and never leaves it. So a 500 fare with a
+    // 20 waiting charge and a 30 promotion settled as 500/470 — the rider was
+    // undercharged 20 and the driver was never paid for waiting. Neither figure
+    // was recoverable afterwards, because both sides of the split were wrong by
+    // the same amount and so still reconciled (F4 held while F1 and F2 did not).
+    let original_fare = ride_subtotal(tx, &ride).await?;
 
     if original_fare <= 0 {
         return Ok(None);
     }
 
-    // Reprice against the ACTUAL fare through the same pure function that
-    // priced the estimate, so a fare that moved is honoured rather than
-    // silently applying a stale number.
-    let recomputed = compute_discount(&promo.rules(), original_fare);
-
-    // Variance guard: a fare anomaly (a runaway detour, a bad meter reading)
-    // must not be able to drain a campaign budget through a single ride. Past
-    // the tolerance the discount falls back to what was actually reserved.
-    let ceiling = redemption
-        .estimated_discount
-        .saturating_mul(100 + variance_tolerance_percent.max(0))
-        / 100;
-    let variance_clamped = recomputed > ceiling;
-    let final_discount = if variance_clamped {
-        redemption.estimated_discount
-    } else {
-        recomputed
-    };
-    // Never more than the fare, whatever the guard decided (D8).
-    let final_discount = final_discount.clamp(0, original_fare);
+    // Reprice against the ACTUAL fare, honouring a fare that moved rather than
+    // applying a stale number, and fall back to the reserved estimate if it
+    // moved further than tolerance allows.
+    //
+    // This is `settlement_discount` rather than an inline calculation because
+    // the driver's fare breakdown quotes the same function mid-ride. A driver
+    // tells the rider what to hand over BEFORE this runs; if the two ever
+    // disagreed, that figure would change underneath them at the roadside.
+    let SettlementQuote {
+        discount: final_discount,
+        variance_clamped,
+        fare_clamped_remainder,
+    } = settlement_discount(
+        &promo.rules(),
+        redemption.estimated_discount,
+        original_fare,
+        variance_tolerance_percent,
+    );
+    // F1/F5: this subtraction is the whole contract — subtotal minus discount,
+    // with the discount already clamped into the fare, so `final_fare >= 0`.
     let final_fare = original_fare - final_discount;
 
     // Move the campaign's budget by the DIFFERENCE between what was held and
@@ -681,10 +855,11 @@ async fn settle_in_txn(
     .await
     .map_err(|err| AppError::DatabaseError(err.to_string()))?;
 
-    // Book the platform's share as a credit owed to the driver, and discharge
-    // it against their subscription balance. A zero discount produces no
-    // ledger row — there is nothing owed.
+    // Book the platform's share as a credit owed to the driver, and pay it
+    // into their wallet. A zero discount produces no ledger row — there is
+    // nothing owed.
     if final_discount > 0 {
+        let now = Utc::now().fixed_offset();
         let credit = platform_funded_credits::ActiveModel {
             id: ActiveValue::Set(ulid_string()),
             ride_id: ActiveValue::Set(ride_id.to_string()),
@@ -693,11 +868,11 @@ async fn settle_in_txn(
             redemption_id: ActiveValue::Set(redemption.id.clone()),
             amount: ActiveValue::Set(final_discount),
             settlement_state: ActiveValue::Set(
-                CreditSettlementState::AppliedToSubscription,
+                CreditSettlementState::CreditedToWallet,
             ),
             settled_invoice_id: ActiveValue::Set(None),
-            created_at: ActiveValue::Set(Utc::now().fixed_offset()),
-            settled_at: ActiveValue::Set(Some(Utc::now().fixed_offset())),
+            created_at: ActiveValue::Set(now),
+            settled_at: ActiveValue::Set(Some(now)),
         };
 
         // The UNIQUE on ride_id makes this the idempotency anchor of last
@@ -708,43 +883,30 @@ async fn settle_in_txn(
             .await
             .map_err(|err| AppError::DatabaseError(err.to_string()))?;
 
-        // Reduce what the driver owes us by what we owe them. amount_due is
-        // allowed to go negative — that is a carry-forward credit, and the
-        // nightly accrual bills on top of it naturally. Drivers with no
-        // subscription row simply have nothing to offset; the ledger row above
-        // still records the debt.
-        let applied = tx
-            .execute(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                r#"
-                UPDATE subscriptions
-                   SET amount_due = COALESCE(amount_due, 0) - $2,
-                       updated_at = NOW()
-                 WHERE driver_id = $1
-                "#,
-                vec![
-                    Value::String(Some(Box::new(ride.driver_id.clone()))),
-                    Value::BigInt(Some(final_discount)),
-                ],
-            ))
-            .await
-            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
-
-        if applied.rows_affected() == 0 {
-            // Leave the credit recorded but mark it as still owed, so
-            // reconciliation can find drivers who need manual settlement.
-            platform_funded_credits::Entity::update_many()
-                .col_expr(
-                    platform_funded_credits::Column::SettlementState,
-                    sea_orm::sea_query::Expr::cust(
-                        "'pending'::credit_settlement_state",
-                    ),
-                )
-                .filter(platform_funded_credits::Column::RideId.eq(ride_id))
-                .exec(tx)
-                .await
-                .map_err(|err| AppError::DatabaseError(err.to_string()))?;
-        }
+        // Pay the driver, rather than discounting what they owe us.
+        //
+        // This used to subtract from `subscriptions.amount_due`. That was not
+        // compensation: there is no path from a subscription balance to cash,
+        // so a driver who handed over KES 50 of fare at the roadside got a
+        // cheaper future invoice and nothing else — and got nothing at all if
+        // they had no subscription row, were suspended, or were on a free
+        // trial, since the accrual job skips all three. The wallet is the
+        // ledger that already holds real payout money (referral rewards), and
+        // it is where this belongs.
+        //
+        // `reference_id = ride_id` pairs with UNIQUE(reference, reference_id):
+        // a second settlement of the same ride fails the insert and aborts
+        // this transaction rather than crediting twice.
+        crate::queries::wallet::credit_wallet(
+            tx,
+            &ride.driver_id,
+            rust_decimal::Decimal::from(final_discount),
+            "promotion_credit",
+            Some(ride_id),
+            now,
+        )
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
     }
 
     // Finally flip the redemption. Guarded on `reserved` so two concurrent
@@ -784,6 +946,7 @@ async fn settle_in_txn(
         final_fare,
         discount: final_discount,
         variance_clamped,
+        fare_clamped_remainder,
     }))
 }
 

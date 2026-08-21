@@ -18,7 +18,9 @@ use api::schemas::promotions::{
 };
 use api::schemas::promotions_audit;
 use common::{connect, seed_rider};
+use redis_store::r_types::AppError;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use utils::gen_strings::ulid_string;
 
 /// A REAL admin id shape: admin users live in the BFF's Supabase, so this is a
 /// 36-char UUID, not one of our 26-char ULIDs.
@@ -54,6 +56,115 @@ fn new_campaign() -> CreatePromotion {
         auto_apply: false,
         channel: PromotionChannel::SitwegoApp,
         geo_scope_polygon: None,
+    }
+}
+
+/// A hand-picked code that will not collide with another test's.
+///
+/// Every test in this file shares one database, so a literal `"LAUNCH"` would
+/// make the suite order-dependent the moment two tests wanted it. ULID
+/// characters are Crockford base32 — uppercase letters and digits — so the
+/// suffix is legal in a promotion code by construction.
+fn picked_code(tag: &str) -> String {
+    format!("{tag}-{}", &ulid_string()[14..])
+}
+
+#[tokio::test]
+async fn an_operator_can_name_the_campaign_themselves() {
+    let db = connect().await;
+    let mut input = new_campaign();
+    let code = picked_code("LAUNCH");
+    input.code = Some(code.clone());
+
+    let created = db.create_promotion(input, ACTOR).await.expect("create");
+    assert_eq!(created.code, code);
+
+    // The whole point: a rider typing it finds the campaign. A code stored in
+    // a shape the lookup cannot reach is a campaign nobody can redeem.
+    let found =
+        db.find_promotion_by_code(&code).await.expect("lookup").expect("found");
+    assert_eq!(found.id, created.id);
+}
+
+#[tokio::test]
+async fn a_code_typed_in_lower_case_is_stored_the_way_riders_will_send_it() {
+    let db = connect().await;
+    let code = picked_code("SWG-SCLR");
+    let mut input = new_campaign();
+    input.code = Some(format!("  {}  ", code.to_lowercase()));
+
+    let created = db.create_promotion(input, ACTOR).await.expect("create");
+    assert_eq!(created.code, code, "stored uppercase and trimmed");
+    assert!(
+        db.find_promotion_by_code(&code).await.expect("lookup").is_some(),
+        "the normalised form is the one the rider path looks up"
+    );
+}
+
+#[tokio::test]
+async fn a_code_another_campaign_holds_is_refused_with_a_sentence() {
+    let db = connect().await;
+    let code = picked_code("TAKEN");
+    let mut first = new_campaign();
+    first.code = Some(code.clone());
+    db.create_promotion(first, ACTOR).await.expect("first create");
+
+    let mut second = new_campaign();
+    second.code = Some(code.clone());
+    let err = db
+        .create_promotion(second, ACTOR)
+        .await
+        .expect_err("a duplicate code must be refused");
+
+    // The variant, not the message. This is the actual defect being fixed: the
+    // collision used to arrive as a DatabaseError, which renders as a 500 whose
+    // body is the literal string "Database error" — the admin is told nothing.
+    assert!(
+        matches!(err, AppError::ValidationError(_)),
+        "a taken code is the operator's mistake, not a server fault: {err:?}"
+    );
+    assert!(format!("{err}").contains(&code), "the error names the code");
+}
+
+#[tokio::test]
+async fn a_code_differing_only_in_case_is_the_same_code() {
+    let db = connect().await;
+    let code = picked_code("CASE");
+    let mut first = new_campaign();
+    first.code = Some(code.clone());
+    db.create_promotion(first, ACTOR).await.expect("first create");
+
+    let mut second = new_campaign();
+    second.code = Some(code.to_lowercase());
+    let err = db
+        .create_promotion(second, ACTOR)
+        .await
+        .expect_err("case cannot create a second campaign shadowing the first");
+    assert!(matches!(err, AppError::ValidationError(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_malformed_code_is_refused_before_anything_is_written() {
+    let db = connect().await;
+
+    for bad in ["@LAUNCH", "RIDE_50", "SWG SCLR", "AB", "-LAUNCH", "SWG-"] {
+        let mut input = new_campaign();
+        input.code = Some(bad.to_string());
+        let err = match db.create_promotion(input, ACTOR).await {
+            Err(err) => err,
+            Ok(created) => panic!("{bad} was accepted as {}", created.code),
+        };
+        assert!(
+            matches!(err, AppError::ValidationError(_)),
+            "{bad} must be refused as a validation error, got {err:?}"
+        );
+        // Scoped to this code rather than a table count: the suite runs its
+        // tests concurrently against one database, so a global count is a race
+        // and would fail for reasons that have nothing to do with the code.
+        assert!(
+            db.find_promotion_by_code(bad).await.expect("lookup").is_none(),
+            "{bad} was refused but left a row behind"
+        );
     }
 }
 
@@ -124,6 +235,190 @@ async fn draft_campaigns_are_freely_editable() {
     assert_eq!(updated.value, 75);
     assert_eq!(updated.min_fare, 200);
     assert_eq!(updated.name, "Renamed");
+}
+
+/// `created_at` is when the campaign was created and nothing may move it. It
+/// is what `list_promotions` orders by, and what this row reports as its
+/// creation date to the admin API and into every audit before/after state.
+///
+/// Topping up a live campaign's budget is the one edit the runbook actively
+/// recommends, which is precisely why an update must not rewrite it.
+#[tokio::test]
+async fn editing_a_campaign_never_moves_when_it_was_created() {
+    let db = connect().await;
+    let created =
+        db.create_promotion(new_campaign(), ACTOR).await.expect("create");
+    let opened = created.created_at;
+
+    let renamed = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some(picked_code("AGED")),
+                budget_cap: Some(50_000),
+                ..Default::default()
+            },
+            ACTOR,
+        )
+        .await
+        .expect("edit draft");
+    assert_eq!(
+        renamed.created_at, opened,
+        "an edit moved the creation date"
+    );
+    assert!(
+        renamed.updated_at >= opened,
+        "updated_at is what should move"
+    );
+
+    // Status changes go through a different ActiveModel, built the same way.
+    let activated = db
+        .set_promotion_status(&created.id, PromotionStatus::Active, ACTOR)
+        .await
+        .expect("activate");
+    assert_eq!(
+        activated.created_at, opened,
+        "activating moved the creation date"
+    );
+}
+
+#[tokio::test]
+async fn a_draft_can_be_renamed_because_a_typo_is_otherwise_permanent() {
+    let db = connect().await;
+    let created =
+        db.create_promotion(new_campaign(), ACTOR).await.expect("create");
+    let generated = created.code.clone();
+
+    let code = picked_code("SWG-SCLR");
+    let updated = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some(code.clone()),
+                ..Default::default()
+            },
+            ACTOR_EDITOR,
+        )
+        .await
+        .expect("rename draft");
+
+    assert_eq!(updated.code, code);
+    // The old code is released, not merely shadowed — there is no delete
+    // endpoint, so if a rename left the previous code occupied a mistyped
+    // campaign would burn that code forever, which is the reason this exists.
+    assert!(
+        db.find_promotion_by_code(&generated).await.expect("lookup").is_none(),
+        "the code the campaign gave up should be free again"
+    );
+
+    let audit = promotions_audit::Entity::find()
+        .filter(promotions_audit::Column::PromotionId.eq(&created.id))
+        .filter(promotions_audit::Column::Action.eq("promotion.update"))
+        .all(db.conn())
+        .await
+        .expect("audit rows");
+    assert_eq!(audit.len(), 1, "the rename is on the record");
+    assert_eq!(audit[0].actor, ACTOR_EDITOR);
+}
+
+#[tokio::test]
+async fn resaving_a_campaigns_own_code_is_not_a_conflict() {
+    let db = connect().await;
+    let code = picked_code("RESAVE");
+    let mut input = new_campaign();
+    input.code = Some(code.clone());
+    let created = db.create_promotion(input, ACTOR).await.expect("create");
+
+    // An admin re-submitting an unchanged form must not be told the campaign
+    // has taken its own code.
+    let updated = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some(code.to_lowercase()),
+                name: Some("Renamed".to_string()),
+                ..Default::default()
+            },
+            ACTOR,
+        )
+        .await
+        .expect("resaving the same code is a no-op");
+    assert_eq!(updated.code, code);
+    assert_eq!(updated.name, "Renamed");
+}
+
+#[tokio::test]
+async fn an_activated_campaigns_code_cannot_be_changed() {
+    let db = connect().await;
+    let created =
+        db.create_promotion(new_campaign(), ACTOR).await.expect("create");
+    db.set_promotion_status(&created.id, PromotionStatus::Active, ACTOR)
+        .await
+        .expect("activate");
+
+    // Once live the code is on posters and in riders' hands. Moving it would
+    // silently invalidate every one of them.
+    let err = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some(picked_code("TOOLATE")),
+                ..Default::default()
+            },
+            ACTOR,
+        )
+        .await
+        .expect_err("a live campaign's code is frozen");
+    assert!(format!("{err}").contains("frozen"), "unclear error: {err}");
+
+    let reloaded = common::promotion(&db, &created.id).await;
+    assert_eq!(reloaded.code, created.code, "nothing moved");
+}
+
+#[tokio::test]
+async fn a_draft_cannot_be_renamed_onto_a_code_someone_else_holds() {
+    let db = connect().await;
+    let code = picked_code("HELD");
+    let mut held = new_campaign();
+    held.code = Some(code.clone());
+    db.create_promotion(held, ACTOR).await.expect("create holder");
+
+    let created =
+        db.create_promotion(new_campaign(), ACTOR).await.expect("create");
+    let err = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some(code.clone()),
+                ..Default::default()
+            },
+            ACTOR,
+        )
+        .await
+        .expect_err("renaming onto a taken code must be refused");
+
+    assert!(matches!(err, AppError::ValidationError(_)), "{err:?}");
+    assert!(format!("{err}").contains(&code));
+}
+
+#[tokio::test]
+async fn a_draft_cannot_be_renamed_to_something_unreadable() {
+    let db = connect().await;
+    let created =
+        db.create_promotion(new_campaign(), ACTOR).await.expect("create");
+
+    let err = db
+        .update_promotion(
+            &created.id,
+            UpdatePromotion {
+                code: Some("@LAUNCH".to_string()),
+                ..Default::default()
+            },
+            ACTOR,
+        )
+        .await
+        .expect_err("the rename path validates like the create path");
+    assert!(matches!(err, AppError::ValidationError(_)), "{err:?}");
 }
 
 #[tokio::test]

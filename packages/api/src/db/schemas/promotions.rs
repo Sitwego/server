@@ -236,9 +236,35 @@ impl Related<super::promotion_redemptions::Entity> for Entity {
 }
 
 impl ActiveModelBehavior for ActiveModel {
+    /// `updated_at` is stamped here; `created_at` deliberately is NOT.
+    ///
+    /// SeaORM derives `Default for ActiveModel` from this function, and every
+    /// partial update in this codebase is built as
+    /// `ActiveModel { id: Unchanged(..), ..Default::default() }`. So whatever
+    /// `new()` sets is written by every UPDATE, not just by inserts.
+    ///
+    /// For `updated_at` that is exactly right — an update should touch it, and
+    /// a site that forgets still gets correct behaviour. For `created_at` it
+    /// was a bug: it moved the creation date forward on every write, and
+    /// `reserve`, `settle` and `release` all write this row, so a campaign in
+    /// use had its creation date reset on every single booking.
+    ///
+    /// Two consequences. `list_promotions` orders by `created_at DESC`, so the
+    /// admin list silently became "most recently touched" rather than "newest
+    /// first" — the busiest campaign sat at the top whatever its age. And the
+    /// creation date this row reports to the admin API and records in the
+    /// audit trail was simply not the date it was created, which for an
+    /// entity that spends money is a record-keeping defect rather than a
+    /// cosmetic one.
+    ///
+    /// It does NOT affect `daily_burn_rate` or `projected_exhaustion`: both
+    /// measure from `valid_from`, which no update path touches.
+    ///
+    /// Both insert sites (`create_promotion` and the test seed) set
+    /// `created_at` explicitly, and the column is `NOT NULL DEFAULT NOW()`, so
+    /// leaving it unset here cannot produce a row without one.
     fn new() -> Self {
         Self {
-            created_at: Set(chrono::Utc::now().into()),
             updated_at: Set(chrono::Utc::now().into()),
             ..ActiveModelTrait::default()
         }

@@ -17,7 +17,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use utils::{Result, gen_strings::ulid_string};
 
-use crate::promotions::rules::normalize_code;
+use crate::promotions::rules::parse_code;
+use crate::queries::promotions::PromotionQueries;
 use crate::schemas::promotions::{
     self, PromotionChannel, PromotionDiscountType, PromotionStatus,
 };
@@ -59,10 +60,60 @@ fn default_max_per_rider() -> i32 {
     1
 }
 
+/// How many times to reroll a generated code before giving up.
+///
+/// The collision probability is 31⁻⁸ ≈ 10⁻¹², so this loop realistically never
+/// runs twice. It exists because a collision would otherwise surface to the
+/// operator as *"that code is taken"* naming a code they never chose, which is
+/// a support ticket nobody can close.
+const CODE_GENERATION_ATTEMPTS: usize = 5;
+
+/// Whether a `DbErr` is Postgres `23505 unique_violation`.
+///
+/// On `promotions` the only unique constraints are the primary key and `code`
+/// (plus the redundant `idx_promotions_code_upper` covering the same column),
+/// and ids are freshly minted ULIDs — so a 23505 here can only mean the code.
+///
+/// Matched on SQLSTATE rather than by hunting for a constraint name in the
+/// error text: the name is a schema detail that a future migration is free to
+/// change, the SQLSTATE is in the standard.
+fn is_duplicate_code(err: &sea_orm::DbErr) -> bool {
+    err.sql_err().is_some_and(|e| {
+        matches!(e, sea_orm::SqlErr::UniqueConstraintViolation(_))
+    })
+}
+
+/// The sentence an operator sees when the code they picked is spoken for.
+/// Shared by the pre-check and the constraint backstop so which one fired is
+/// invisible from outside.
+fn code_taken(code: &str) -> AppError {
+    AppError::ValidationError(format!(
+        "Promotion code {code} is already taken by another campaign"
+    ))
+}
+
+/// A generated code no campaign currently holds.
+async fn generate_unused_code(db: &Database) -> Result<String, AppError> {
+    for _ in 0..CODE_GENERATION_ATTEMPTS {
+        let code = crate::promotions::generate_promotion_code();
+        if db.find_promotion_by_code(&code).await?.is_none() {
+            return Ok(code);
+        }
+    }
+    Err(AppError::InternalError(format!(
+        "Could not generate an unused promotion code in \
+         {CODE_GENERATION_ATTEMPTS} attempts"
+    )))
+}
+
 /// Fields a draft campaign may be edited with. All optional — absent means
 /// "leave alone".
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdatePromotion {
+    /// Rename the campaign's code. Draft only — a code that has been printed
+    /// on anything is not a thing to move. There is no delete endpoint, so
+    /// without this a typo'd hand-picked code would hold that code forever.
+    pub code: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub discount_type: Option<PromotionDiscountType>,
@@ -234,18 +285,26 @@ impl PromotionAdminQueries for Database {
             ));
         }
 
+        // A hand-picked code is checked for shape here and for availability
+        // just below; a generated one is rerolled until it is free. Either way
+        // what comes out is a code no other campaign holds *as of this moment*
+        // — the insert carries the real guarantee (see `is_duplicate_code`).
         let code = match input.code {
-            Some(code) => normalize_code(&code),
-            None => crate::promotions::generate_promotion_code(),
+            Some(raw) => {
+                let code = parse_code(&raw).map_err(|err| {
+                    AppError::ValidationError(err.to_string())
+                })?;
+                if self.find_promotion_by_code(&code).await?.is_some() {
+                    return Err(code_taken(&code));
+                }
+                code
+            }
+            None => generate_unused_code(self).await?,
         };
-        if code.is_empty() {
-            return Err(AppError::ValidationError(
-                "Promotion code cannot be empty".to_string(),
-            ));
-        }
 
         let id = ulid_string();
         let now = Utc::now().fixed_offset();
+        let code_for_error = code.clone();
         let model = promotions::ActiveModel {
             id: ActiveValue::Set(id.clone()),
             code: ActiveValue::Set(code),
@@ -279,7 +338,18 @@ impl PromotionAdminQueries for Database {
         let created = promotions::Entity::insert(model)
             .exec_with_returning(self.conn())
             .await
-            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+            .map_err(|err| {
+                // The check above is a TOCTOU window: two admins submitting the
+                // same code in the same instant both pass it, and one of the
+                // two inserts then loses to the unique index. That is the
+                // layer actually enforcing uniqueness — the pre-check only
+                // exists to give the common case a sentence instead of a 500.
+                if is_duplicate_code(&err) {
+                    code_taken(&code_for_error)
+                } else {
+                    AppError::DatabaseError(err.to_string())
+                }
+            })?;
 
         // The geography column lives outside the entity, so it is written
         // separately when supplied.
@@ -312,7 +382,8 @@ impl PromotionAdminQueries for Database {
         // A live campaign has riders holding quotes and reservations holding
         // budget under its current terms. The only safe change is more money.
         if !is_draft {
-            let touches_rules = input.name.is_some()
+            let touches_rules = input.code.is_some()
+                || input.name.is_some()
                 || input.description.is_some()
                 || input.discount_type.is_some()
                 || input.value.is_some()
@@ -376,6 +447,23 @@ impl PromotionAdminQueries for Database {
             updated_at: ActiveValue::Set(Utc::now().fixed_offset()),
             ..Default::default()
         };
+        // Kept for the error message if the update loses the same race
+        // `create_promotion` guards against.
+        let mut renamed_to = None;
+        if let Some(raw) = input.code {
+            let code = parse_code(&raw)
+                .map_err(|err| AppError::ValidationError(err.to_string()))?;
+            // Submitting the code the campaign already has is a no-op, not a
+            // conflict — an admin re-saving an unchanged form must not be told
+            // the campaign has taken its own code.
+            if code != current.code {
+                if self.find_promotion_by_code(&code).await?.is_some() {
+                    return Err(code_taken(&code));
+                }
+                renamed_to = Some(code.clone());
+                model.code = ActiveValue::Set(code);
+            }
+        }
         if let Some(v) = input.name {
             model.name = ActiveValue::Set(v);
         }
@@ -423,7 +511,10 @@ impl PromotionAdminQueries for Database {
         let updated = promotions::Entity::update(model)
             .exec(self.conn())
             .await
-            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+            .map_err(|err| match renamed_to {
+                Some(code) if is_duplicate_code(&err) => code_taken(&code),
+                _ => AppError::DatabaseError(err.to_string()),
+            })?;
 
         self.write_audit(
             AuditEntry::promotion(actor, "promotion.update", &updated.id)
