@@ -9,3 +9,6 @@ tmp
 .claude/
 .agents/
 skills-lock.json
+
+# Dev server log (run_api_dev.sh tees into this).
+api-dev.log

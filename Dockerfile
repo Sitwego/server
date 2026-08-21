@@ -19,9 +19,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Install Rust toolchain
+#
+# The channel is a dated nightly (see rust-toolchain.toml) because
+# .cargo/config.toml passes `-Z threads=8`, which stable rejects.
+#
+# Anchored to the start of the line: a bare `grep 'channel'` also matches the
+# explanatory comments in rust-toolchain.toml, which yields two lines and feeds
+# garbage to --default-toolchain.
 COPY rust-toolchain.toml ./
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-    sh -s -- -y --profile minimal --default-toolchain $(grep 'channel' rust-toolchain.toml | sed 's/.*"\(.*\)".*/\1/')
+    sh -s -- -y --profile minimal --default-toolchain $(grep -E '^[[:space:]]*channel' rust-toolchain.toml | sed 's/.*"\(.*\)".*/\1/')
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 # Install cargo-chef
@@ -36,7 +43,23 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # ---------- COOKER STAGE ----------
 FROM chef AS builder
-ARG rust_flags
+
+# Nightly build flags for the image.
+#
+# Defaulted rather than left empty for two reasons:
+#
+#  1. RUSTFLAGS as an env var *replaces* `build.rustflags` from
+#     .cargo/config.toml, it does not append to it. An empty ENV RUSTFLAGS
+#     still counts as set, so leaving this blank silently dropped the
+#     `-Z threads=8` the config file asks for.
+#  2. This ENV applies to both `cargo chef cook` and the `cargo build` below.
+#     RUSTFLAGS is part of cargo's fingerprint, so if the two stages disagree
+#     every cached dependency is rebuilt and cargo-chef buys us nothing. One
+#     value set here keeps them identical.
+#
+# Override for a one-off build with --build-arg rust_flags="...", but keep
+# `-Z threads=8` in the value unless you also drop it from .cargo/config.toml.
+ARG rust_flags="-Z threads=8"
 ENV RUSTFLAGS=$rust_flags
 WORKDIR /usr/src/api
 

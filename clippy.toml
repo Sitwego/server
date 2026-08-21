@@ -1,3 +1,15 @@
 # clippy.toml
 avoid-breaking-exported-api = false
 cognitive-complexity-threshold = 25
+
+# `utils::Error` carries an `axum::HeaderMap` in its `Http` variant, which puts
+# it just over clippy's default 128-byte `result_large_err` threshold. Since
+# `utils::Result<T>` is the return type of essentially every handler and query
+# in the workspace, the lint fires in every crate rather than at one bad call
+# site.
+#
+# Raised rather than silenced so a genuinely oversized error type still gets
+# caught. The principled fix is to box the HeaderMap
+# (`Http(StatusCode, String, Box<HeaderMap>)`), which shrinks every Result in
+# the codebase but touches ~16 construction sites -- worth doing separately.
+large-error-threshold = 192
