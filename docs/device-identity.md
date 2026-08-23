@@ -7,7 +7,7 @@ earlier ones says they are worth their false-positive cost.
 | Stage | What it does | Status |
 |---|---|---|
 | 0 | National ID / passport uniqueness at approval | **Shipped** |
-| 1 | Device hash, log-only | **Shipped** |
+| 1 | Device hash, log-only | **Shipped** (server + client) |
 | 2 | Read the data and decide | **Not started** — needs 3–4 weeks of Stage 1 data |
 | 3 | Enforce | **Conditional on Stage 2** |
 
@@ -35,34 +35,57 @@ no request-shape change at all.
 
 ---
 
-## ⚠ Before Stage 2 can be read: confirm what the client sends
+## What the client sends — resolved
 
-**This is unresolved and it decides whether the collected data means anything.**
-
-The server hashes whatever arrives in `device_id`. Whether that is a *device*
-identity or an *install* identity is a property of the driver app, and it has
-not been verified:
-
-| If the app sends | Then a collision means | Verdict |
-|---|---|---|
-| `DeviceInfo.getAndroidId()` (SSAID) | two accounts on one handset | **usable** |
-| a per-install UUID | two accounts on one *install* | undercounts badly — survives neither reinstall nor app-data clear, so it cannot see ban evasion at all |
-| the FCM / push token | almost nothing | unusable; it rotates on its own |
-
-If it is not SSAID, the required client change is:
+`mobility-captain` now sends the Android SSAID, via `src/lib/deviceId.ts`:
 
 ```ts
-const ssaid = Platform.OS === 'android' ? await DeviceInfo.getAndroidId() : null;
+Application.getAndroidId()   // expo-application, Android only, guarded + try/catch
 ```
 
-sent in the existing `device_id` field on login. `react-native-device-info`,
-no Nitro module. Guard on `Platform.OS`; failure must be non-fatal and silent —
-if the call throws, log in normally with no id.
+**Before this, it sent the hardcoded string `"some-device-id"`** — the same
+literal for every driver on every device. Had the pepper been set while that was
+live, every driver would have hashed to one value and every activation would
+have looked like a collision with the entire fleet. The pepper defaulting to
+empty is what made that harmless.
 
-**Do not start counting the 3–4 weeks until this is confirmed.** Reading Stage 2
-off install-scoped data would answer the wrong question convincingly.
+SSAID survives reinstalling the app and clearing app data, which is the whole
+point: an identifier that resets on reinstall cannot see someone re-registering
+after being removed. It resets on a factory reset, and it changes if the APK
+**signing key** changes — so moving to Play App Signing, or re-keying the app,
+silently restarts the dataset from zero, exactly like rotating the pepper.
 
----
+Deliberately not used: the advertising id (Play policy forbids linking GAID to
+persistent identifiers for this purpose), and IMEI/serial/MAC (unavailable to
+normal apps since Android 10, and a policy violation to attempt).
+
+## ⚠ Coverage fills slowly — read this before starting the Stage 2 clock
+
+The hash is written **on login only**, and drivers rarely log in:
+
+- the JWT lasts **90 days** (`auth_token.rs`), and
+- the app persists the session, so a logged-in driver never re-authenticates.
+
+In a 3–4 week window you will therefore capture new signups, reinstalls, and
+whoever's token happened to expire — **not the existing fleet**. Collision
+counts read as a share of *approvals* stay meaningful, since an approval implies
+a recent signup and so a recent login. But do not read low absolute numbers as
+"the abuse isn't happening" when they may only mean "most drivers haven't logged
+in since this shipped".
+
+Two ways to widen coverage if the sample turns out too thin:
+
+1. Also record the hash on an authenticated endpoint the app hits often. The
+   obvious candidate is `PUT /api/profile/device-info` — though note
+   `useUpdatePushToken` in the client currently has **no callers**, so that
+   endpoint appears to be dead today.
+2. Accept the slow fill and read Stage 2 later, against approvals rather than
+   against the whole fleet.
+
+Related: because nothing sets `profile.client_device_type`, the server-side iOS
+guard (which reads it) degrades to "treat as Android" for everyone. That is
+correct for an Android-only fleet, and the client-side `Platform.OS` guard is
+the real protection — but the server check is not currently doing any work.
 
 ## What is stored
 
