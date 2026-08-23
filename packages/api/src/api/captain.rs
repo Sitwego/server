@@ -170,20 +170,47 @@ pub async fn login_driver(
     Extension(ctx): Extension<Arc<APIContext>>,
     Json(body): Json<LoginData>,
 ) -> Result<Response<DriverLoginResponse>, AppError> {
-    let login_resp = ctx
-        .db
-        .login_driver(
-            &body.phone_number,
-            body.device_id.as_deref(),
-            &body.password,
-        )
-        .await?;
+    let login_resp =
+        ctx.db.login_driver(&body.phone_number, &body.password).await?;
 
     if login_resp.is_none() {
         return Ok(Response::OK(DriverLoginResponse {
             token: None,
             profile_id: None,
         }));
+    }
+
+    // Stage 1 of DEVICE_IDENTITY: note the handset, observe nothing else.
+    //
+    // Deliberately after the credential check, so an unauthenticated caller
+    // cannot write a hash onto someone else's account by guessing a phone
+    // number, and deliberately best-effort: a driver's day of earnings must
+    // never depend on this working. A failure here is a gap in a dataset, and
+    // is traded for a login that succeeds every time.
+    //
+    // The raw identifier stops here. `record_device_hash` takes bytes, so the
+    // value from the wire cannot reach the database layer, and it is never
+    // logged -- only whether one arrived.
+    if let (Some(pepper), Some(device_id)) = (
+        ctx.config.device_hash_pepper_bytes(),
+        body.device_id.as_deref().map(str::trim).filter(|d| !d.is_empty()),
+    ) {
+        let driver_id =
+            login_resp.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+        let hash = utils::hashing_algo::device_hash(&pepper, device_id);
+        if let Err(e) = crate::queries::device_identity::record_device_hash(
+            ctx.db.conn(),
+            &driver_id,
+            &hash,
+        )
+        .await
+        {
+            tracing::warn!(
+                driver_id,
+                "tag=device_hash_write_failed failed to record device hash: \
+                 {e:?}"
+            );
+        }
     }
 
     let token = Claims::create_token(

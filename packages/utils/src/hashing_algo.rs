@@ -261,6 +261,37 @@ pub fn hash_value(value: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+/// Namespace prefix for Android device identifiers, so a hash can never be
+/// confused with one taken over some other kind of id on a future platform.
+const ANDROID_DEVICE_NAMESPACE: &str = "android:";
+
+/// The only form of a device identifier this system is allowed to persist:
+/// `HMAC-SHA256(pepper, "android:" || ssaid)`.
+///
+/// Keyed, not plain. A bare SHA-256 of an SSAID is not a one-way function in
+/// any useful sense — the identifier is a 64-bit value, so anyone holding the
+/// database could enumerate the whole space and recover every raw id. The
+/// pepper lives only on the server, which is what makes the stored value
+/// useless to someone who has the table but not the secret. This is the same
+/// reason `hash_value` above is *not* good enough for this purpose, despite
+/// being right there.
+///
+/// The pepper is never rotated. Rotating it does not re-key anything; it
+/// silently invalidates every stored hash and resets the dataset to empty while
+/// looking like it worked. If rotation ever genuinely becomes necessary, add a
+/// `hash_version` column at that point.
+pub fn device_hash(pepper: &[u8], ssaid: &str) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+
+    // `new_from_slice` only errors for key lengths HMAC cannot take, and HMAC
+    // accepts any length, so this cannot fail in practice.
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(pepper)
+        .expect("HMAC accepts keys of any length");
+    mac.update(ANDROID_DEVICE_NAMESPACE.as_bytes());
+    mac.update(ssaid.as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

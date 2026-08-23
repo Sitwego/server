@@ -213,10 +213,16 @@ pub trait DriverQueries {
         active_categories: &[VehicleCategory],
     ) -> impl std::future::Future<Output = utils::Result<(), AppError>> + Send;
 
+    /// Authenticates a driver by phone + password.
+    ///
+    /// Deliberately takes no device identifier. Stage 1 of DEVICE_IDENTITY
+    /// records the handset, but it records a keyed HASH of it, computed in the
+    /// handler where the pepper lives — so the raw identifier has no route into
+    /// the database layer even by accident. See
+    /// `queries::device_identity::record_device_hash`.
     fn login_driver(
         &self,
         phone_number: &str,
-        device_id: Option<&str>,
         password: &str,
     ) -> impl std::future::Future<
         Output = utils::Result<Option<driver::Model>, AppError>,
@@ -294,7 +300,6 @@ impl DriverQueries for Database {
     async fn login_driver(
         &self,
         phone_number: &str,
-        _device_id: Option<&str>,
         password: &str,
     ) -> utils::Result<Option<driver::Model>, AppError> {
         let found_result = self

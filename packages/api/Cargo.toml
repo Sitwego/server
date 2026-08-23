@@ -53,6 +53,7 @@ rand.workspace = true
 mimalloc = {workspace = true, features = ["secure"]}
 aes-gcm = "0.10.3"
 sha2.workspace = true
+hex.workspace = true
 axum-macros.workspace = true
 google_maps = "3.8.1"
 pathfinding = "4.14.0"

@@ -144,6 +144,18 @@ pub struct Config {
     /// queries M-Pesa for its real outcome.
     #[serde(default = "default_payout_stale_minutes")]
     pub payout_stale_after_minutes: i64,
+    /// Server-side key for device-identifier hashing, as 64 hex characters
+    /// (32 bytes). Empty disables device hashing entirely.
+    ///
+    /// This value must never reach a device. It is what makes the stored hash
+    /// useless to anyone holding the database but not the server secret — an
+    /// unkeyed hash of an Android SSAID is brute-forceable in its entirety.
+    ///
+    /// NEVER ROTATE IT. Rotation does not re-key the stored hashes, it silently
+    /// invalidates all of them and resets the dataset while appearing to
+    /// succeed. See `utils::hashing_algo::device_hash`.
+    #[serde(default)]
+    pub device_hash_pepper: String,
 }
 
 fn default_email_from() -> String {
@@ -199,6 +211,16 @@ impl Config {
         !self.resend_api_key.trim().is_empty()
     }
 
+    /// The device-hash pepper as raw bytes, or `None` when device hashing is
+    /// switched off or misconfigured.
+    ///
+    /// A malformed pepper returns `None` rather than panicking at boot: this
+    /// feature only collects data for a later decision, and refusing to start
+    /// the whole API over it would trade an outage for a gap in a log.
+    pub fn device_hash_pepper_bytes(&self) -> Option<Vec<u8>> {
+        decode_pepper(&self.device_hash_pepper)
+    }
+
     /// Resolve the interface the admin plane should bind to.
     ///
     /// An explicit `ADMIN_BIND_ADDR` is always honoured. Otherwise the default
@@ -245,5 +267,85 @@ impl Config {
             self.aws_secret_access_key.clone(),
             None,
         )
+    }
+}
+
+/// Decodes the device-hash pepper from its hex configuration form.
+///
+/// Returns `None` for "switched off" (empty) and for "misconfigured"
+/// (unparseable, or too short to be a real key) alike. Both mean the same thing
+/// operationally — no hashing happens — and neither is worth refusing to boot
+/// over: this feature collects data for a decision that has not been made yet,
+/// so trading an outage for a gap in a dataset would be the wrong way round.
+///
+/// A short-but-valid hex string is rejected rather than accepted quietly. HMAC
+/// takes a key of any length, so a two-character pepper would work perfectly
+/// and protect nothing, and the failure would be invisible in every test.
+fn decode_pepper(configured: &str) -> Option<Vec<u8>> {
+    /// 32 bytes, matching `openssl rand -hex 32` in `.env.example`.
+    const MIN_PEPPER_BYTES: usize = 32;
+
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    match hex::decode(configured) {
+        Ok(bytes) if bytes.len() >= MIN_PEPPER_BYTES => Some(bytes),
+        Ok(bytes) => {
+            tracing::warn!(
+                "DEVICE_HASH_PEPPER decodes to {} bytes, which is below the \
+                 {MIN_PEPPER_BYTES}-byte minimum; device hashing is disabled",
+                bytes.len(),
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                "DEVICE_HASH_PEPPER is not valid hex ({e}); device hashing \
+                 is disabled"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod device_pepper_tests {
+    use super::decode_pepper;
+
+    /// The default. Absent configuration must switch the feature off, not
+    /// hash everything under an empty key.
+    #[test]
+    fn empty_is_off() {
+        assert_eq!(decode_pepper(""), None);
+        assert_eq!(decode_pepper("   "), None);
+    }
+
+    #[test]
+    fn a_full_length_hex_pepper_decodes() {
+        let hex = "a".repeat(64);
+        assert_eq!(decode_pepper(&hex), Some(vec![0xaa; 32]));
+    }
+
+    /// Whitespace from a copy-pasted .env line must not silently disable the
+    /// feature.
+    #[test]
+    fn surrounding_whitespace_is_tolerated() {
+        let hex = format!("  {}\n", "b".repeat(64));
+        assert!(decode_pepper(&hex).is_some());
+    }
+
+    /// The dangerous case: valid hex that is far too short. HMAC would accept
+    /// it and the hashes would look completely normal.
+    #[test]
+    fn a_short_pepper_is_refused() {
+        assert_eq!(decode_pepper("abcd"), None);
+        assert_eq!(decode_pepper(&"a".repeat(62)), None);
+    }
+
+    #[test]
+    fn non_hex_is_refused() {
+        assert_eq!(decode_pepper("not-hex-at-all"), None);
+        assert_eq!(decode_pepper(&"z".repeat(64)), None);
     }
 }

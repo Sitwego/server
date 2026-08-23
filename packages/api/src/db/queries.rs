@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod bussines;
 pub mod customer;
+pub mod device_identity;
 pub mod doc_status;
 pub mod docs;
 pub mod driver_earnings;

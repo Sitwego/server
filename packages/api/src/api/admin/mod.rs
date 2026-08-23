@@ -708,6 +708,39 @@ async fn activate_driver(
                 "failed to issue referral reward on activation: {e:?}"
             ),
         }
+
+        // Stage 1 of DEVICE_IDENTITY: note whether this driver shares a handset
+        // with another activated one, and DO NOTHING ABOUT IT.
+        //
+        // Runs after activation, never before, so it cannot become a gate by
+        // accident: whatever this finds, the driver above is already live. That
+        // is the whole contract of this stage -- Stage 2 reads these rows and
+        // decides whether the pattern is real and worth acting on, and "it
+        // isn't, keep logging" is a perfectly good answer.
+        //
+        // A collision is not evidence of fraud on its own. Family sharing a
+        // phone, a borrowed handset at a recruitment drive, and staff testing
+        // all land here too, which is exactly why nothing automated may act on
+        // it.
+        match crate::queries::device_identity::record_activation_collision(
+            &ctx.db, &driver_id,
+        )
+        .await
+        {
+            Ok(Some(collision)) => tracing::info!(
+                driver_id,
+                "tag=device_collision context=kyc_approval others={} \
+                 other_driver_ids={:?}",
+                collision.other_driver_ids.len(),
+                collision.other_driver_ids,
+            ),
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                driver_id,
+                "tag=device_collision_failed could not record device \
+                 collision: {e:?}"
+            ),
+        }
     }
 
     Ok(StatusCode::OK)
