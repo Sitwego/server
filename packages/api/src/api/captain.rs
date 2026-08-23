@@ -253,6 +253,26 @@ pub async fn logout_driver(
     Extension(driver_id): Extension<String>,
 ) -> Result<StatusCode, AppError> {
     ctx.db.logout_driver(&driver_id).await?;
+
+    // Make logging out mean it. The token is valid for 90 days and carries no
+    // server-side state, so before this a "logged out" driver's token kept
+    // working for the rest of its life — which matters most on a handset that
+    // gets shared, sold, or handed back.
+    //
+    // Not fatal: the driver has already been signed out on their own device, so
+    // failing the request would tell them logout did not work when the visible
+    // half of it did.
+    if let Err(e) = crate::queries::session_revocation::revoke_sessions(
+        &ctx.db, &ctx.redis, &driver_id,
+    )
+    .await
+    {
+        error!(
+            "tag=revoke_on_logout_failed driver_id={driver_id} \
+             (their token remains valid until it expires): {e:?}"
+        );
+    }
+
     Ok(StatusCode::OK)
 }
 

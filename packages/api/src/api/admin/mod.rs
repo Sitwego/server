@@ -116,6 +116,10 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         )
         .route("/admin/drivers/{driver_id}/activate", post(activate_driver))
         .route(
+            "/admin/drivers/{driver_id}/revoke-sessions",
+            post(revoke_driver_sessions),
+        )
+        .route(
             "/admin/drivers/{driver_id}/documents/{kind}/{document_type}/unlock",
             post(unlock_document),
         )
@@ -136,6 +140,27 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
             admin_internal_auth,
         ))
         .layer(Extension(ctx))
+}
+
+/// Sign a driver out of every device they are currently signed in on.
+///
+/// The lever that did not exist. A stolen or sold handset could not be cut off
+/// at all: tokens last 90 days, and the only way to invalidate one was to
+/// rotate `JWT_SECRETE_KEY`, which signs out the entire fleet.
+///
+/// Deliberately separate from deactivation. This is for "that phone is not in
+/// their hands any more", which says nothing about whether the driver should
+/// still be working — they log back in on their new handset and carry on.
+async fn revoke_driver_sessions(
+    Path(driver_id): Path<String>,
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<StatusCode, AppError> {
+    crate::queries::session_revocation::revoke_sessions(
+        &ctx.db, &ctx.redis, &driver_id,
+    )
+    .await
+    .map_err(|e| AppError::InternalError(e.to_string()))?;
+    Ok(StatusCode::OK)
 }
 
 /// Take a driver out of the dispatch pool right now.
@@ -766,6 +791,22 @@ async fn activate_driver(
         // they cannot take new rides either way — this stops them being offered
         // any in the meantime.
         evict_from_dispatch(&ctx, &driver_id).await;
+
+        // The eligibility gate covers the two earning endpoints; everything
+        // else — profile PII, earnings, ride history — was still readable for
+        // the remaining life of a 90-day token. Cutting the sessions closes
+        // that, and is what makes a revoked activation take effect now rather
+        // than whenever the token happens to run out.
+        if let Err(e) = crate::queries::session_revocation::revoke_sessions(
+            &ctx.db, &ctx.redis, &driver_id,
+        )
+        .await
+        {
+            tracing::error!(
+                "tag=revoke_on_deactivate_failed driver_id={driver_id} \
+                 (their token remains valid until it expires): {e:?}"
+            );
+        }
     }
 
     Ok(StatusCode::OK)

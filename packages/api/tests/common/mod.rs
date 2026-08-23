@@ -22,6 +22,7 @@ use api::schemas::promotions::{
     self, PromotionChannel, PromotionDiscountType, PromotionStatus,
 };
 use db_store::{ConnectOptions, Database};
+use redis_store::{RedisConfig, RedisConnectionPool};
 use sea_orm::{ActiveValue, ConnectionTrait, DbBackend, Statement};
 use utils::{executor::Executor, gen_strings::ulid_string};
 
@@ -48,6 +49,25 @@ pub async fn connect() -> Arc<Database> {
         Database::new(opts, Executor)
             .await
             .expect("connect to test database (is TEST_DATABASE_URL set?)"),
+    )
+}
+
+/// Connects to a Redis for the tests that need one (session revocation caches
+/// there). `TEST_REDIS_PORT` overrides the port so a scratch instance can be
+/// used instead of a developer's real one.
+pub async fn connect_redis() -> Arc<RedisConnectionPool> {
+    let port = std::env::var("TEST_REDIS_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(6379);
+    Arc::new(
+        RedisConnectionPool::new(RedisConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            ..Default::default()
+        })
+        .await
+        .expect("connect to test Redis (is one running?)"),
     )
 }
 

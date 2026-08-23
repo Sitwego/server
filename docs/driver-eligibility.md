@@ -111,10 +111,55 @@ offers they cannot take until they go offline.
 Deactivation is reported ahead of suspension: it is the more fundamental state,
 and it sends the driver to their documents rather than to billing.
 
+## Session revocation
+
+The gate above covers the two earning endpoints. Everything else — profile PII,
+earnings, ride history — was readable for the rest of a 90-day token, because
+tokens carried no server-side state and there was no way to invalidate one.
+There is now.
+
+`profile.tokens_valid_from` records the instant an account's sessions were cut;
+any token whose `iat` predates it is refused with `401` and
+`x-expired-token: true`, the same signal the driver app already treats as
+session-over. Because `iat` is in every token ever issued, this revokes the
+~90 days of tokens **already in circulation** — no token format change, no flag
+day. See `202608241200000_session_revocation.sql` for why this beats a `jti`
+denylist here.
+
+Revocation is triggered by:
+
+| Event | Why |
+|---|---|
+| Driver logs out | Logout now means it. Matters most on a shared or resold handset. |
+| Admin deactivates a driver | The ban case — closes read access, not just earning. |
+| `POST /admin/drivers/{id}/revoke-sessions` | The stolen-handset case. Separate from deactivation: the driver logs back in on their new phone and carries on. |
+
+**Admin suspend deliberately does NOT revoke.** Suspension is recoverable by the
+driver, and signing them out would remove access to the screens showing what
+they owe. The eligibility gate already stops them earning while keeping read
+access.
+
+### It fails open
+
+If the revocation state cannot be read — Redis down *and* Postgres down — the
+request is allowed and `tag=revocation_check_failed` is logged. **That alert
+must page someone: while it fires, revocation is not being enforced.**
+
+The trade is deliberate. Failing closed would make Redis and Postgres a hard
+dependency of authentication itself, so a blip would sign every driver out
+mid-shift and — since this returns the header the app treats as session-over —
+bounce the whole fleet to the login screen at once. A token surviving an outage
+is exactly the situation that existed before this was written; a fleet-wide
+forced logout is not.
+
+The lookup is one Redis GET per authenticated request, hitting Postgres only on
+a cache miss, with the negative answer ("never revoked", which is almost every
+account) cached too. The cache lives in Redis rather than in-process so a
+revocation lands on every API instance at once.
+
 ## Not covered
 
-- **There is still no token revocation.** These checks run per request against
-  the database, which is what makes them effective — but the JWT itself stays
-  valid for its full 90 days, and anything not on this list accepts it.
+- **Rotating `JWT_SECRETE_KEY` is still the only fleet-wide kill switch**, and
+  it signs out every driver and rider at once.
 - Rides already in progress. A driver blocked mid-shift finishes the trip they
   are on.
