@@ -73,19 +73,22 @@ a recent signup and so a recent login. But do not read low absolute numbers as
 "the abuse isn't happening" when they may only mean "most drivers haven't logged
 in since this shipped".
 
-Two ways to widen coverage if the sample turns out too thin:
+Expiry now actually produces a login. It previously did not: the backend has
+always answered an expired token with `401` plus `x-expired-token: true`
+(`auth_middleware.rs`), and the app ignored the header — so a driver whose token
+ran out sat in a signed-in app where every request failed, with no route back to
+the login screen. `mobility-captain` now logs them out and sends them to it.
+That closes the loop, but it does not accelerate it: the fleet still turns over
+at whatever rate 90-day tokens expire.
 
-1. Also record the hash on an authenticated endpoint the app hits often. The
-   obvious candidate is `PUT /api/profile/device-info` — though note
-   `useUpdatePushToken` in the client currently has **no callers**, so that
-   endpoint appears to be dead today.
-2. Accept the slow fill and read Stage 2 later, against approvals rather than
-   against the whole fleet.
+If the sample turns out too thin, the widening option is to record the hash on
+an authenticated endpoint the app hits often — the obvious candidate is
+`PUT /api/profile/device-info`, though note `useUpdatePushToken` in the client
+currently has **no callers**, so that endpoint appears to be dead today.
 
-Related: because nothing sets `profile.client_device_type`, the server-side iOS
-guard (which reads it) degrades to "treat as Android" for everyone. That is
-correct for an Android-only fleet, and the client-side `Platform.OS` guard is
-the real protection — but the server check is not currently doing any work.
+Minor, and moot while the fleet is Android-only: nothing sets
+`profile.client_device_type`, so the server-side iOS guard that reads it treats
+everyone as Android. The client's `Platform.OS` check is the real protection.
 
 ## What is stored
 
