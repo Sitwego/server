@@ -138,6 +138,24 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .layer(Extension(ctx))
 }
 
+/// Take a driver out of the dispatch pool right now.
+///
+/// The database is the source of truth and `work_eligibility` is what actually
+/// blocks the driver, so this is best-effort: if Redis is unreachable the admin
+/// action still stands, and the driver is refused at `accept_ride` instead.
+/// Without it, though, a suspended driver keeps receiving offers they can no
+/// longer accept until they happen to go offline — which could be a full shift
+/// of ringing phone and rejected rides.
+async fn evict_from_dispatch(ctx: &Arc<APIContext>, driver_id: &str) {
+    match ctx.driver_pool_manager.remove_driver(driver_id).await {
+        Ok(()) => tracing::info!("tag=dispatch_evicted driver_id={driver_id}"),
+        Err(e) => tracing::error!(
+            "tag=dispatch_evict_failed driver_id={driver_id} \
+             (they are still blocked at accept_ride): {e:?}"
+        ),
+    }
+}
+
 /// Suspend a driver's billing (stops further accrual).
 async fn suspend_driver(
     Path(driver_id): Path<String>,
@@ -147,6 +165,7 @@ async fn suspend_driver(
         .set_plan_active(&driver_id, false)
         .await
         .map_err(|e| AppError::InternalError(e.to_string()))?;
+    evict_from_dispatch(&ctx, &driver_id).await;
     Ok(StatusCode::OK)
 }
 
@@ -741,6 +760,12 @@ async fn activate_driver(
                  collision: {e:?}"
             ),
         }
+    } else {
+        // Revoking an activation has to reach a driver who is working right
+        // now. `driver.activated` is checked at go_online and accept_ride, so
+        // they cannot take new rides either way — this stops them being offered
+        // any in the meantime.
+        evict_from_dispatch(&ctx, &driver_id).await;
     }
 
     Ok(StatusCode::OK)

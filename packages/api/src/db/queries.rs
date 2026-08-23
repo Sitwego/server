@@ -23,3 +23,4 @@ pub mod resubmission;
 pub mod ride;
 pub mod ride_fare;
 pub mod wallet;
+pub mod work_eligibility;

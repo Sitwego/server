@@ -144,6 +144,17 @@ pub struct Config {
     /// queries M-Pesa for its real outcome.
     #[serde(default = "default_payout_stale_minutes")]
     pub payout_stale_after_minutes: i64,
+    /// Whether an inactive or suspended driver is actually stopped from
+    /// working, as opposed to merely logged.
+    ///
+    /// Off by default, and that default is load-bearing. `is_plan_active` was
+    /// added as `BOOLEAN DEFAULT FALSE`, which backfilled every subscription
+    /// that already existed — so drivers who predate that migration read as
+    /// suspended while working perfectly well today. Turning this on without
+    /// first checking how many of those there are would stop them earning all
+    /// at once. See `docs/driver-eligibility.md`.
+    #[serde(default)]
+    pub driver_eligibility_enforced: bool,
     /// Server-side key for device-identifier hashing, as 64 hex characters
     /// (32 bytes). Empty disables device hashing entirely.
     ///

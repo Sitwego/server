@@ -1656,6 +1656,23 @@ pub async fn accept_ride_request(
     Extension(driver_id): Extension<String>,
     Path((ride_id, vc)): Path<(RideId, VehicleCategory)>,
 ) -> Result<Json<AcceptedRideResp>, AppError> {
+    // The second door to earning, and the one that actually matters: eviction
+    // from the dispatch pool is best-effort (Redis may be down, or the driver
+    // may have gone online before an admin acted), so this is what makes a
+    // deactivation real. A ride already in progress is untouched — the block
+    // stops new work, it does not strand a rider mid-trip.
+    if let Some(block) = crate::queries::work_eligibility::work_block_for(
+        &ctx.db,
+        &driver_id,
+        ctx.config.driver_eligibility_enforced,
+        "accept_ride",
+    )
+    .await
+    .map_err(|e| AppError::DatabaseError(e.to_string()))?
+    {
+        return Err(AppError::Forbidden(block.message().to_string()));
+    }
+
     let response = DriverResponse {
         driver_id: driver_id.to_owned(),
         accepted: true,

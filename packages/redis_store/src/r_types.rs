@@ -72,6 +72,12 @@ pub enum AppError {
     Conflict(String),
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
+    /// Authenticated, but not permitted — distinct from `Unauthorized`, which
+    /// means "your credentials are the problem". A driver whose account is
+    /// deactivated or suspended holds a perfectly valid token; re-authenticating
+    /// would not help them, and a 401 would tell the client otherwise.
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
     #[error("Gone: {0}")]
     Gone(String),
     /// Returned by the rate limiter when a request exceeds its policy.
@@ -116,6 +122,7 @@ impl IntoResponse for AppError {
             ),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::TooManyRequests {
                 key,

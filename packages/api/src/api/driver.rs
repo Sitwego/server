@@ -8,7 +8,7 @@ use redis_store::r_types::AppError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{str::FromStr, sync::Arc};
-use tracing::info;
+use tracing::{error, info};
 use utils::{Result, gen_strings::ulid_string, round_kes_to_nearest_ten};
 
 use crate::{
@@ -44,6 +44,26 @@ pub async fn go_online(
         .and_then(|header_value| header_value.to_str().ok())
         .and_then(|vt_str| VehicleCategory::from_str(vt_str).ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
+
+    // Going online is one of the two doors to earning, and until this check
+    // existed a valid token was the only thing behind either of them: a
+    // deactivated or suspended driver could simply carry on working. Read-only
+    // endpoints stay open deliberately, so a blocked driver can still see why.
+    if crate::queries::work_eligibility::work_block_for(
+        &ctx.db,
+        &driver_id,
+        ctx.config.driver_eligibility_enforced,
+        "go_online",
+    )
+    .await
+    .map_err(|e| {
+        error!("failed to check work eligibility for {driver_id}: {e:?}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+    .is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     info!(
         "Driver {} going online with vehicle category {:?}",
