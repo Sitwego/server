@@ -163,6 +163,91 @@ async fn revoke_driver_sessions(
     Ok(StatusCode::OK)
 }
 
+/// Applies the device-collision rule to an activation about to happen.
+///
+/// Returns `Some(err)` only in `enforce` mode, and only when this driver's
+/// handset is already in use by another activated driver.
+///
+/// The collision is recorded in every mode that detects at all, so the Stage 2
+/// dataset keeps growing whether or not anyone is being blocked — turning
+/// enforcement on must not change what is being measured, or the before/after
+/// comparison is worthless.
+///
+/// Never fails the activation on an error of its own. If the check itself
+/// breaks, the driver goes live: a fraud control that is down must not become
+/// an onboarding outage.
+async fn device_collision_block(
+    ctx: &Arc<APIContext>,
+    driver_id: &str,
+    overridden: bool,
+) -> Option<AppError> {
+    use crate::queries::device_identity::{
+        EnforcementMode, record_activation_collision,
+    };
+
+    let mode =
+        EnforcementMode::from_config(&ctx.config.device_enforcement_mode);
+    if !mode.detects() {
+        return None;
+    }
+
+    let collision = match record_activation_collision(&ctx.db, driver_id).await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!(
+                driver_id,
+                "tag=device_collision_failed could not record device \
+                 collision (ALLOWING the activation): {e:?}"
+            );
+            return None;
+        }
+    };
+
+    if mode.blocks() && !overridden {
+        tracing::info!(
+            driver_id,
+            "tag=device_blocked context=kyc_approval others={} \
+             other_driver_ids={:?}",
+            collision.other_driver_ids.len(),
+            collision.other_driver_ids,
+        );
+        // Named to the ADMIN, who has to resolve it by looking at two accounts.
+        // The driver is told nothing: they simply remain un-activated, which is
+        // the state they were already in, and no message names the signal that
+        // fired.
+        Some(AppError::Conflict(format!(
+            "This handset is already in use by {} other activated driver \
+             account(s). Review both accounts, then re-send with \
+             \"override_device_collision\": true to activate anyway.",
+            collision.other_driver_ids.len()
+        )))
+    } else if mode.blocks() {
+        // Overridden. Counted separately because this number, against the
+        // blocked count, is what says whether the rule is catching fraud or
+        // catching families.
+        tracing::info!(
+            driver_id,
+            "tag=device_override context=kyc_approval others={} \
+             other_driver_ids={:?}",
+            collision.other_driver_ids.len(),
+            collision.other_driver_ids,
+        );
+        None
+    } else {
+        // Shadow: the number to read before flipping the switch.
+        tracing::info!(
+            driver_id,
+            "tag=device_would_block context=kyc_approval others={} \
+             other_driver_ids={:?}",
+            collision.other_driver_ids.len(),
+            collision.other_driver_ids,
+        );
+        None
+    }
+}
+
 /// Take a driver out of the dispatch pool right now.
 ///
 /// The database is the source of truth and `work_eligibility` is what actually
@@ -675,6 +760,19 @@ struct ActivateReq {
     /// on (the driver does not pick a plan during onboarding). Ignored on revoke.
     #[serde(default)]
     plan_id: Option<String>,
+    /// Activate even though this driver's handset is already used by another
+    /// activated account (DEVICE_IDENTITY Stage 3).
+    ///
+    /// The appeal path, and it has to exist. A shared handset is not proof of
+    /// anything — family, a borrowed phone at a recruitment drive, staff
+    /// testing — so without a way for an admin to say "I looked at both
+    /// accounts and this one is genuine", a wrongly-caught driver would be
+    /// stuck forever and the rule would be worse than no rule.
+    ///
+    /// Every use is logged as `tag=device_override`. That count IS the
+    /// false-positive rate: if it tracks the block count, the rule is wrong.
+    #[serde(default)]
+    override_device_collision: bool,
 }
 
 /// Confirm (or revoke) a driver's go-live activation. Going live is hard-guarded
@@ -716,6 +814,26 @@ async fn activate_driver(
             .start_driver_trial(&driver_id, plan_id, 14)
             .await
             .map_err(|e| AppError::InternalError(e.to_string()))?;
+
+        // Stage 3 of DEVICE_IDENTITY. Detection runs BEFORE the flag is
+        // flipped, because the strongest outcome allowed here is "leave this
+        // one for a human" -- and once `activated` is true there is nothing
+        // left to withhold.
+        //
+        // A collision is not evidence of fraud. Family sharing a phone, a
+        // borrowed handset at a recruitment drive, and staff testing all land
+        // here too, which is why the maximum automated outcome is a refused
+        // activation the admin can simply repeat after looking at both
+        // accounts. Nobody is banned, deactivated, or locked out of logging in.
+        if let Some(block) = device_collision_block(
+            &ctx,
+            &driver_id,
+            body.override_device_collision,
+        )
+        .await
+        {
+            return Err(block);
+        }
     }
 
     ctx.db
@@ -753,36 +871,24 @@ async fn activate_driver(
             ),
         }
 
-        // Stage 1 of DEVICE_IDENTITY: note whether this driver shares a handset
-        // with another activated one, and DO NOTHING ABOUT IT.
-        //
-        // Runs after activation, never before, so it cannot become a gate by
-        // accident: whatever this finds, the driver above is already live. That
-        // is the whole contract of this stage -- Stage 2 reads these rows and
-        // decides whether the pattern is real and worth acting on, and "it
-        // isn't, keep logging" is a perfectly good answer.
-        //
-        // A collision is not evidence of fraud on its own. Family sharing a
-        // phone, a borrowed handset at a recruitment drive, and staff testing
-        // all land here too, which is exactly why nothing automated may act on
-        // it.
-        match crate::queries::device_identity::record_activation_collision(
+        // This driver got through, so any collision recorded against them has
+        // been dealt with -- an admin looked at both accounts and decided this
+        // one is genuine. Stopping the clock here is what makes
+        // time-to-resolution measurable without a separate workflow, and that
+        // number is the one that says whether the rule is too tight.
+        match crate::queries::device_identity::resolve_open_collisions(
             &ctx.db, &driver_id,
         )
         .await
         {
-            Ok(Some(collision)) => tracing::info!(
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
                 driver_id,
-                "tag=device_collision context=kyc_approval others={} \
-                 other_driver_ids={:?}",
-                collision.other_driver_ids.len(),
-                collision.other_driver_ids,
+                "tag=device_collision_resolved collisions={n}"
             ),
-            Ok(None) => {}
             Err(e) => tracing::error!(
                 driver_id,
-                "tag=device_collision_failed could not record device \
-                 collision: {e:?}"
+                "tag=device_collision_resolve_failed {e:?}"
             ),
         }
     } else {

@@ -155,6 +155,17 @@ pub struct Config {
     /// at once. See `docs/driver-eligibility.md`.
     #[serde(default)]
     pub driver_eligibility_enforced: bool,
+    /// What happens when a driver is activated from a handset another
+    /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
+    ///
+    /// Defaults to `shadow` — detect and record, activate anyway — because that
+    /// is exactly what Stage 1 already did. Deploying the enforcement code must
+    /// not start refusing drivers on its own; `enforce` requires a deliberate
+    /// flip against a Stage 2 finding. `off` stops detection altogether and
+    /// with it the dataset Stage 2 reads, so it is a kill switch rather than a
+    /// resting state. See `docs/device-identity.md`.
+    #[serde(default)]
+    pub device_enforcement_mode: String,
     /// Server-side key for device-identifier hashing, as 64 hex characters
     /// (32 bytes). Empty disables device hashing entirely.
     ///

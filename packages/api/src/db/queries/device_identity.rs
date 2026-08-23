@@ -154,3 +154,127 @@ pub async fn record_activation_collision(
         other_driver_ids: other_ids,
     }))
 }
+
+/// What happens when a driver is activated from a handset another activated
+/// driver already uses.
+///
+/// Runtime-switchable via `DEVICE_ENFORCEMENT_MODE`. It is an env var, so
+/// flipping it needs a restart — not a deploy, which is the distinction that
+/// matters when the rule turns out to be too tight at 2am.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnforcementMode {
+    /// Detect nothing. The kill switch, for if the check itself misbehaves —
+    /// it also stops the data collection Stage 2 depends on, so it is not the
+    /// default.
+    Off,
+    /// Detect and record, activate anyway. Stage 1's behaviour exactly, and the
+    /// default: deploying Stage 3 must not start blocking anyone on its own.
+    #[default]
+    Shadow,
+    /// Detect, record, and refuse the activation. Requires a Stage 2 finding
+    /// that says the abuse is real and worth the false positives.
+    Enforce,
+}
+
+impl EnforcementMode {
+    /// Parses the configured value, defaulting to [`Shadow`](Self::Shadow).
+    ///
+    /// An unrecognised value falls back to `Shadow` with a warning rather than
+    /// to `Enforce`: a typo in an environment variable must never be the reason
+    /// drivers start being refused.
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Self::Off,
+            "enforce" => Self::Enforce,
+            "shadow" | "" => Self::Shadow,
+            other => {
+                tracing::warn!(
+                    "DEVICE_ENFORCEMENT_MODE={other:?} is not one of \
+                     off|shadow|enforce; falling back to shadow"
+                );
+                Self::Shadow
+            }
+        }
+    }
+
+    pub fn blocks(self) -> bool {
+        matches!(self, Self::Enforce)
+    }
+
+    pub fn detects(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Marks this driver's open collisions resolved.
+///
+/// Called when an activation SUCCEEDS. An admin looked at both accounts and
+/// decided this one is genuine, so the clock on that collision stops — which is
+/// what makes time-to-resolution measurable without inventing a workflow for
+/// it. Best-effort: a metric must not be able to fail an activation.
+pub async fn resolve_open_collisions(
+    db: &Database,
+    driver_id: &str,
+) -> utils::Result<u64> {
+    let res = db
+        .conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            UPDATE device_collisions
+               SET resolved_at = NOW()
+             WHERE driver_id = $1
+               AND resolved_at IS NULL
+            "#,
+            vec![Value::String(Some(Box::new(driver_id.to_string())))],
+        ))
+        .await?;
+    Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::EnforcementMode;
+
+    #[test]
+    fn the_default_does_not_block() {
+        assert_eq!(EnforcementMode::default(), EnforcementMode::Shadow);
+        assert!(!EnforcementMode::default().blocks());
+        assert!(EnforcementMode::default().detects());
+    }
+
+    #[test]
+    fn parses_the_three_modes() {
+        assert_eq!(EnforcementMode::from_config("off"), EnforcementMode::Off);
+        assert_eq!(
+            EnforcementMode::from_config("shadow"),
+            EnforcementMode::Shadow
+        );
+        assert_eq!(
+            EnforcementMode::from_config("ENFORCE"),
+            EnforcementMode::Enforce
+        );
+        assert_eq!(
+            EnforcementMode::from_config("  enforce  "),
+            EnforcementMode::Enforce
+        );
+    }
+
+    /// A typo must not be the reason drivers start being refused.
+    #[test]
+    fn an_unknown_value_falls_back_to_shadow() {
+        assert_eq!(
+            EnforcementMode::from_config("enforcing"),
+            EnforcementMode::Shadow
+        );
+        assert_eq!(EnforcementMode::from_config(""), EnforcementMode::Shadow);
+    }
+
+    /// Off stops detecting, which stops the Stage 2 dataset. Deliberate, and
+    /// deliberately not the default.
+    #[test]
+    fn off_detects_nothing() {
+        assert!(!EnforcementMode::Off.detects());
+        assert!(!EnforcementMode::Off.blocks());
+    }
+}

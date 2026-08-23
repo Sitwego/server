@@ -9,7 +9,7 @@ earlier ones says they are worth their false-positive cost.
 | 0 | National ID / passport uniqueness at approval | **Shipped** |
 | 1 | Device hash, log-only | **Shipped** (server + client) |
 | 2 | Read the data and decide | **Not started** — needs 3–4 weeks of Stage 1 data |
-| 3 | Enforce | **Conditional on Stage 2** |
+| 3 | Enforce | **Built, shipped in `shadow`** — do not set `enforce` without a Stage 2 finding |
 
 Nothing in Stage 1 blocks, rejects, deactivates, or changes anything a driver
 can see. It exists to answer one question: does one-person-many-accounts abuse
@@ -177,21 +177,83 @@ subscription. That is what Stage 3 recovers per month.
 
 ---
 
-## Stage 3 — only against a Stage 2 finding that calls for it
+## Stage 3 — built, and switched off
 
-If built, these are required alongside it and none is optional:
+The code exists; the enforcement does not run. `DEVICE_ENFORCEMENT_MODE`
+defaults to `shadow`, which is exactly what Stage 1 already did — detect,
+record, activate anyway. **Deploying Stage 3 changes nobody's outcome.**
 
-- **Transfer path.** A driver logging in on a new handset with a valid OTP
-  silently takes over the hash. No cap, no review, no support ticket — without
-  this, every driver who buys a phone becomes a support escalation.
-- **Appeal path.** A generic "contact support" message in-app. Track
-  time-to-resolution; that number is what tells you the rule is too tight.
-- **Shadow flag.** `device_enforcement_mode: off | shadow | enforce`,
-  togglable at runtime without a deploy.
-- The maximum automated outcome remains `pending_review`. Never a ban, never a
-  deactivation, never a blocked login.
+| Mode | Behaviour |
+|---|---|
+| `off` | Detect nothing. A kill switch, not a resting state — it also stops the dataset Stage 2 reads. |
+| `shadow` *(default)* | Detect, record, log `tag=device_would_block`, activate anyway. |
+| `enforce` | Refuse the activation with a `409`. |
 
----
+It is an env var, so flipping it needs a **restart, not a deploy** — the
+distinction that matters when the rule turns out to be too tight at 2am. A
+value that is not one of the three falls back to `shadow` with a warning, never
+to `enforce`: a typo must not be the reason drivers start being refused.
+
+### What enforcement actually does
+
+At activation, before `activated` is flipped: if this driver's handset is
+already used by another **activated** driver, the activation is refused. The
+driver stays exactly where they were — un-activated, documents approved,
+awaiting a human. **No ban, no deactivation, no blocked login**, and nothing
+driver-facing names the signal.
+
+Detection runs *before* the flip on purpose. Once `activated` is true there is
+nothing left to withhold, and the strongest outcome this is allowed to reach is
+"leave this one for a person".
+
+If the check itself errors, the driver goes live. A fraud control that is down
+must not become an onboarding outage.
+
+### The appeal path
+
+`POST /admin/drivers/{id}/activate` with `"override_device_collision": true`.
+
+This has to exist. A shared handset is not proof of anything — family, a
+borrowed phone at a recruitment drive, staff testing — so without a way for an
+admin to say "I looked at both accounts and this one is genuine", a wrongly
+caught driver is stuck forever and the rule is worse than no rule.
+
+**Every override is logged as `tag=device_override`. That count, against
+`tag=device_blocked`, IS the false-positive rate.** If the two track each other,
+the rule is wrong and should go back to `shadow`.
+
+### The transfer path
+
+A driver who buys a new phone is never re-examined, because the rule fires at
+approval only and their approval already happened. Login always takes the new
+hash and can never block — that is asserted directly in
+`tests/device_identity.rs`. Without this, every handset upgrade would become a
+support escalation.
+
+### Time-to-resolution
+
+`device_collisions.resolved_at` is stamped when a held driver is successfully
+activated, so the metric falls out of the existing workflow:
+
+```sql
+SELECT count(*)                       AS resolved,
+       avg(resolved_at - detected_at) AS mean_time_to_resolve,
+       max(resolved_at - detected_at) AS worst
+  FROM device_collisions WHERE resolved_at IS NOT NULL;
+
+-- still stuck, which is the expensive kind of false positive
+SELECT count(*), min(detected_at)
+  FROM device_collisions WHERE resolved_at IS NULL;
+```
+
+### Before setting `enforce`
+
+1. Answer Stage 2 above — write the finding down.
+2. Read `tag=device_would_block` as a share of approvals over the window.
+3. Confirm the client is released and drivers are actually logging in, or the
+   hashes are too sparse for any of this to mean anything.
+4. Play Integrity is **not** implemented. It was conditional on Stage 2 finding
+   scripted or emulator registration, and Stage 2 has not run.
 
 ## Compliance
 

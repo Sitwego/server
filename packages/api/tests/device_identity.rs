@@ -15,7 +15,8 @@ mod common;
 
 use api::queries::admin::docs::AdminDocuments;
 use api::queries::device_identity::{
-    record_activation_collision, record_device_hash,
+    EnforcementMode, record_activation_collision, record_device_hash,
+    resolve_open_collisions,
 };
 use db_store::Database;
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
@@ -346,4 +347,167 @@ async fn re_activation_appends_rather_than_conflicting() {
         2,
         "append-only: a second activation records a second observation"
     );
+}
+
+// ------------------------------------------------------- stage 3 ----
+
+async fn open_collisions(db: &Database, driver_id: &str) -> i64 {
+    db.conn()
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT count(*) AS n FROM device_collisions \
+             WHERE driver_id = $1 AND resolved_at IS NULL",
+            vec![driver_id.into()],
+        ))
+        .await
+        .expect("count open collisions")
+        .expect("no row")
+        .try_get::<i64>("", "n")
+        .expect("decode")
+}
+
+/// Deploying Stage 3 must not start refusing anyone by itself. The default is
+/// the behaviour Stage 1 already had.
+#[tokio::test]
+async fn the_default_mode_detects_but_does_not_block() {
+    assert_eq!(EnforcementMode::default(), EnforcementMode::Shadow);
+    assert!(EnforcementMode::default().detects());
+    assert!(!EnforcementMode::default().blocks());
+}
+
+/// Turning enforcement on must not change what is being measured, or the
+/// before/after comparison Stage 2 rests on is worthless.
+#[tokio::test]
+async fn every_detecting_mode_still_records_the_collision() {
+    let db = connect().await;
+    let hash = device_hash(PEPPER, &unique_ssaid("still-records"));
+
+    let first = seed_driver(&db).await;
+    record_device_hash(db.conn(), &first, &hash).await.unwrap();
+    activate(&db, &first).await;
+
+    let second = seed_driver(&db).await;
+    record_device_hash(db.conn(), &second, &hash).await.unwrap();
+
+    // The recording call is the same one both shadow and enforce make; the mode
+    // only decides what the caller does with the answer.
+    let collision = record_activation_collision(&db, &second)
+        .await
+        .unwrap()
+        .expect("collision must be detected before activation");
+    assert_eq!(collision.other_driver_ids, vec![first.clone()]);
+    assert_eq!(open_collisions(&db, &second).await, 1);
+}
+
+/// Detection has to work BEFORE the driver is activated — that is the whole
+/// difference between Stage 1 and Stage 3. Stage 1 could rely on the row
+/// already being live; this must not.
+#[tokio::test]
+async fn a_collision_is_visible_before_the_driver_is_activated() {
+    let db = connect().await;
+    let hash = device_hash(PEPPER, &unique_ssaid("pre-activation"));
+
+    let holder = seed_driver(&db).await;
+    record_device_hash(db.conn(), &holder, &hash).await.unwrap();
+    activate(&db, &holder).await;
+
+    let applicant = seed_driver(&db).await;
+    record_device_hash(db.conn(), &applicant, &hash).await.unwrap();
+    // deliberately NOT activated
+
+    assert!(
+        record_activation_collision(&db, &applicant).await.unwrap().is_some(),
+        "the rule must fire while the driver is still un-activated"
+    );
+}
+
+/// The appeal path's other half: once an admin decides the account is genuine
+/// and activates it, the clock on that collision stops. Without this there is
+/// no way to tell how long wrongly-caught drivers stay stuck, which is the
+/// number that says whether the rule is too tight.
+#[tokio::test]
+async fn activating_resolves_the_open_collision() {
+    let db = connect().await;
+    let hash = device_hash(PEPPER, &unique_ssaid("resolve"));
+
+    let holder = seed_driver(&db).await;
+    record_device_hash(db.conn(), &holder, &hash).await.unwrap();
+    activate(&db, &holder).await;
+
+    let applicant = seed_driver(&db).await;
+    record_device_hash(db.conn(), &applicant, &hash).await.unwrap();
+    record_activation_collision(&db, &applicant).await.unwrap().unwrap();
+    assert_eq!(open_collisions(&db, &applicant).await, 1);
+
+    let resolved = resolve_open_collisions(&db, &applicant).await.unwrap();
+
+    assert_eq!(resolved, 1);
+    assert_eq!(
+        open_collisions(&db, &applicant).await,
+        0,
+        "an activation must stop the clock on the collision it was held for"
+    );
+}
+
+/// Resolving is idempotent and does not reach across drivers — resolving one
+/// account must not silently clear somebody else's open case.
+#[tokio::test]
+async fn resolving_is_idempotent_and_scoped_to_one_driver() {
+    let db = connect().await;
+    let hash = device_hash(PEPPER, &unique_ssaid("scoped"));
+
+    let holder = seed_driver(&db).await;
+    record_device_hash(db.conn(), &holder, &hash).await.unwrap();
+    activate(&db, &holder).await;
+
+    let a = seed_driver(&db).await;
+    record_device_hash(db.conn(), &a, &hash).await.unwrap();
+    record_activation_collision(&db, &a).await.unwrap().unwrap();
+
+    let b = seed_driver(&db).await;
+    record_device_hash(db.conn(), &b, &hash).await.unwrap();
+    record_activation_collision(&db, &b).await.unwrap().unwrap();
+
+    assert_eq!(resolve_open_collisions(&db, &a).await.unwrap(), 1);
+    assert_eq!(
+        resolve_open_collisions(&db, &a).await.unwrap(),
+        0,
+        "resolving twice must not re-stamp anything"
+    );
+    assert_eq!(
+        open_collisions(&db, &b).await,
+        1,
+        "another driver's open collision must be untouched"
+    );
+}
+
+/// THE TRANSFER PATH. A driver who already got through and then buys a new
+/// phone must never be re-examined: the rule fires at approval only, and
+/// approval has already happened. Without this every handset upgrade becomes a
+/// support escalation.
+#[tokio::test]
+async fn an_activated_driver_changing_handsets_is_never_re_examined() {
+    let db = connect().await;
+
+    let driver = seed_driver(&db).await;
+    let old = device_hash(PEPPER, &unique_ssaid("old-handset"));
+    record_device_hash(db.conn(), &driver, &old).await.unwrap();
+    activate(&db, &driver).await;
+
+    // Someone else is already on the handset they move to.
+    let shared = device_hash(PEPPER, &unique_ssaid("busy-handset"));
+    let incumbent = seed_driver(&db).await;
+    record_device_hash(db.conn(), &incumbent, &shared).await.unwrap();
+    activate(&db, &incumbent).await;
+
+    // The move itself: login writes the new hash, unconditionally.
+    let wrote = record_device_hash(db.conn(), &driver, &shared).await.unwrap();
+
+    assert!(
+        wrote,
+        "login must always take the hash — it can never block"
+    );
+    assert_eq!(stored_hash(&db, &driver).await, Some(shared));
+    // They are already activated, so the approval-time rule never runs again.
+    // Nothing above returned an error and nothing revoked their activation.
 }
