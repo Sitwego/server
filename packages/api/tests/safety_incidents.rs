@@ -36,7 +36,8 @@ async fn trigger(
     source: IncidentSource,
 ) -> (String, IncidentStatus, TriggerEffect, i32) {
     let ride = db.ride_for_incident(ride_id).await.unwrap().unwrap();
-    let r = db.record_trigger(&ride, source, None).await.unwrap();
+    let r =
+        db.record_trigger(&ride, ride.snapshot(), source, None).await.unwrap();
     (
         r.incident.id.clone(),
         r.incident.status().unwrap(),
@@ -110,9 +111,14 @@ async fn concurrent_first_alerts_open_exactly_once() {
     let results = futures::future::join_all((0..20).map(|_| {
         let (db, ride) = (db.clone(), ride.clone());
         async move {
-            db.record_trigger(&ride, IncidentSource::AlertSafetyTeam, None)
-                .await
-                .unwrap()
+            db.record_trigger(
+                &ride,
+                ride.snapshot(),
+                IncidentSource::AlertSafetyTeam,
+                None,
+            )
+            .await
+            .unwrap()
         }
     }))
     .await;

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::APIContext;
 use crate::queries::safety::{LocationPing, SafetyQueries};
-use crate::safety::{IncidentSource, TriggerEffect, paging};
+use crate::safety::{IncidentSource, TriggerEffect, paging, routes};
 
 /// How long after a ride ends the rider can still raise an alert on it.
 /// Trouble at or just after drop-off is real; a week-old ride is not an
@@ -74,8 +74,13 @@ pub async fn create_incident(
         ));
     }
 
-    let result =
-        ctx.db.record_trigger(&ride, body.source, body.rider_location).await?;
+    // Keep the booked route with the incident: the dispatcher's copy expires.
+    let mut snapshot = ride.snapshot();
+    snapshot.route = routes::booked_route(&ctx, &ride.ride_id).await;
+    let result = ctx
+        .db
+        .record_trigger(&ride, snapshot, body.source, body.rider_location)
+        .await?;
     let incident = &result.incident;
 
     if let TriggerEffect::Opened { reopened } = result.effect {

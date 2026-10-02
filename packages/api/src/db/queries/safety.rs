@@ -174,6 +174,7 @@ impl RideForIncident {
                 self.dropoff_lng,
                 &self.dropoff_label,
             ),
+            route: None,
         }
     }
 
@@ -420,9 +421,11 @@ pub trait SafetyQueries {
     ) -> impl Future<Output = Result<Option<RideForIncident>, AppError>> + Send;
 
     /// Applies a rider trigger to the ride's incident, creating it if needed.
+    /// `snapshot` is only stored when this call creates the incident.
     fn record_trigger(
         &self,
         ride: &RideForIncident,
+        snapshot: IncidentSnapshot,
         source: IncidentSource,
         rider_location: Option<LocationPing>,
     ) -> impl Future<Output = Result<TriggerResult, AppError>> + Send;
@@ -612,11 +615,12 @@ impl SafetyQueries for Database {
     async fn record_trigger(
         &self,
         ride: &RideForIncident,
+        snapshot: IncidentSnapshot,
         source: IncidentSource,
         rider_location: Option<LocationPing>,
     ) -> Result<TriggerResult, AppError> {
         let ride = ride.clone();
-        let snapshot = serde_json::to_value(ride.snapshot())
+        let snapshot = serde_json::to_value(snapshot)
             .map_err(|e| AppError::InternalError(e.to_string()))?;
         read_committed(self, |tx| async move {
             let result =

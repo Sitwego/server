@@ -14,6 +14,7 @@
 //! without a database; `queries::safety` applies them under a row lock.
 
 pub mod paging;
+pub mod routes;
 
 use std::fmt;
 use std::str::FromStr;
@@ -276,6 +277,10 @@ pub struct IncidentSnapshot {
     pub vehicle_type: Option<String>,
     pub pickup: Option<SnapshotPlace>,
     pub dropoff: Option<SnapshotPlace>,
+    /// The booked pickup -> destination route, `[lng, lat]`, copied from the
+    /// dispatcher's short-lived cache so the incident keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

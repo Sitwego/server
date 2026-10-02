@@ -27,7 +27,9 @@ use crate::queries::safety::{
     OncallInput, OncallPatch, OncallRow, QueueFilter, SafetyConfigRow,
     SafetyQueries,
 };
-use crate::safety::{AgentAction, IncidentOutcome, IncidentStatus, paging};
+use crate::safety::{
+    AgentAction, IncidentOutcome, IncidentStatus, paging, routes,
+};
 use crate::types::DriverId;
 
 pub fn routes() -> Router {
@@ -90,8 +92,12 @@ struct IncidentDetail {
     rider_false_alarm_count: i32,
     driver: Option<Person>,
     rider_locations: Vec<IncidentLocationRow>,
-    /// The car's recorded trail for the ride, `[lng, lat]` pairs.
+    /// The car's recorded GPS fixes for the ride, `[lng, lat]` pairs.
     car_trail: Vec<[f64; 2]>,
+    /// The same trail snapped to roads, when the routing server is up.
+    car_route: Option<Vec<[f64; 2]>>,
+    /// Pickup -> destination by road, as booked.
+    planned_route: Option<Vec<[f64; 2]>>,
     /// The car's latest fix from the live tracking cache.
     car_live: Option<LivePosition>,
 }
@@ -165,7 +171,21 @@ async fn get_incident(
         None => (None, None),
     };
 
+    // A missing trail must not take the incident page down with it.
+    let car_trail = car_trail.unwrap_or_default();
+    let planned = match (&snapshot.route, &snapshot.pickup, &snapshot.dropoff) {
+        (Some(route), _, _) => Some(route.clone()),
+        (None, Some(p), Some(d)) => {
+            routes::planned_route(&ctx, &id, [p.lng, p.lat], [d.lng, d.lat])
+                .await
+        }
+        _ => None,
+    };
+    let car_route = routes::car_route(&ctx, &id, &car_trail).await;
+
     Ok(Json(IncidentDetail {
+        car_route,
+        planned_route: planned,
         rider: Person {
             id: incident.rider_id.clone(),
             name: Some(snapshot.rider_name.clone()),
@@ -175,8 +195,7 @@ async fn get_incident(
         driver,
         events: events?,
         rider_locations: rider_locations?,
-        // A missing trail must not take the incident page down with it.
-        car_trail: car_trail.unwrap_or_default(),
+        car_trail,
         car_live,
         incident,
     }))
