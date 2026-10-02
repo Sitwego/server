@@ -16,6 +16,7 @@ pub mod referral;
 pub mod ride_fare;
 pub mod ride_request;
 pub mod rides;
+pub mod safety;
 pub mod two_factor;
 pub mod wallet;
 
@@ -336,6 +337,26 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/api/promotions/available",
             get(promotions::available_promotions).layer(user_layer.clone()),
+        )
+        // Safety incidents (each handler 404s unless enabled). Raising an
+        // alert is deliberately NOT rate-limited: it must never refuse a
+        // rider with a live ride, and it is idempotent per ride.
+        .route("/api/safety/incidents", post(safety::create_incident))
+        .route(
+            "/api/safety/incidents/{id}",
+            get(safety::get_incident).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/safety/incidents/{id}/location",
+            post(safety::add_location).layer(high_freq_layer.clone()),
+        )
+        .route(
+            "/api/safety/incidents/{id}/safe",
+            post(safety::mark_safe).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/safety/config",
+            get(safety::rider_config).layer(user_layer.clone()),
         )
         // Driver referral programme + the wallet cash rewards land in.
         .route(

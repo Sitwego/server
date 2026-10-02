@@ -36,6 +36,10 @@ pub struct SmsReceipt {
     pub message_id: Option<String>,
     pub status: String,
     pub cost: Option<String>,
+    /// The provider accepted this recipient. `status` is provider-specific
+    /// text; callers that must react to a failed delivery (safety paging)
+    /// should branch on this instead of parsing it.
+    pub success: bool,
 }
 
 use std::future::Future;
@@ -121,6 +125,7 @@ impl SmsSender for AfricasTalkingClient {
                     tracing::warn!(number = %r.number, status = %r.status, "AT delivery failed");
                 }
                 SmsReceipt {
+                    success: r.is_success(),
                     to: r.number,
                     message_id: r.message_id,
                     status: r.status,
@@ -241,6 +246,8 @@ impl SmsSender for TwilioClient {
                 result.to.and_then(|t| t).unwrap_or_else(|| number.clone());
 
             receipts.push(SmsReceipt {
+                // Twilio failures return early above as `Err`.
+                success: true,
                 to,
                 message_id: sid,
                 status,

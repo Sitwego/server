@@ -22,6 +22,7 @@ pub mod referral;
 pub mod resubmission;
 pub mod ride;
 pub mod ride_fare;
+pub mod safety;
 pub mod session_revocation;
 pub mod wallet;
 pub mod work_eligibility;

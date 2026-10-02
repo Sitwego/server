@@ -121,6 +121,26 @@ pub struct Config {
     /// problem should be a withdrawal outage rather than a ride outage.
     #[serde(default)]
     pub payouts_enabled: bool,
+    /// Master switch for safety incidents: the rider's "Alert Sitwego Safety"
+    /// reaching a person on call. Off, the rider endpoints 404 and the
+    /// escalator does not run. Whether the APP promises riders that an alert
+    /// reached someone is a separate, later switch: `safety_config.enabled`,
+    /// flipped from the dashboard once the on-call rota is live.
+    #[serde(default)]
+    pub safety_incidents_enabled: bool,
+    /// Base URL of the admin dashboard, for the link in on-call pages.
+    #[serde(default = "default_safety_admin_url")]
+    pub safety_admin_url: String,
+    /// Africa's Talking credentials (`AT_USERNAME`, `AT_API_KEY`), used to
+    /// page on-call by SMS.
+    #[serde(default)]
+    pub at_username: Option<String>,
+    #[serde(default)]
+    pub at_api_key: Option<String>,
+    /// A registered alphanumeric sender id for safety pages. Omitted, Africa's
+    /// Talking sends from its shared short code.
+    #[serde(default)]
+    pub safety_sms_sender_id: Option<String>,
     /// Smallest withdrawal in whole KES. Exists because every B2C call carries
     /// a Safaricom fee, so a floor keeps a KES 20 withdrawal from costing a
     /// meaningful fraction of itself.
@@ -201,6 +221,10 @@ fn default_referral_reward_value() -> f64 {
 
 fn default_reservation_ttl_minutes() -> i64 {
     30
+}
+
+fn default_safety_admin_url() -> String {
+    "http://localhost:3000".to_string()
 }
 
 fn default_discount_variance_percent() -> i64 {

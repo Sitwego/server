@@ -14,6 +14,7 @@ pub mod migrations;
 pub mod notif;
 pub mod promotions;
 pub mod request;
+pub mod safety;
 pub mod simd_json;
 pub mod tracking;
 pub mod types;

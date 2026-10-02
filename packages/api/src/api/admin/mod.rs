@@ -9,6 +9,7 @@
 
 pub mod email_templates;
 pub mod promotions;
+pub mod safety;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -135,6 +136,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(email_templates::routes())
         // --- ride discount campaigns ---
         .merge(promotions::routes())
+        // --- safety incidents: queue, incident page, rota, settings ---
+        .merge(safety::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,

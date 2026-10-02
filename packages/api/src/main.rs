@@ -287,7 +287,11 @@ pub(crate) async fn update_subscriptions(
     // Payouts whose result callback never arrived. No-op unless payouts are
     // enabled. This one is not optional once they are: a payout stuck in flight
     // is a driver whose money is in neither their wallet nor their phone.
-    api::jobs::payout_reconciler::schedule(&scheduler, ctx).await?;
+    api::jobs::payout_reconciler::schedule(&scheduler, ctx.clone()).await?;
+
+    // Pages and escalates open safety incidents. No-op unless safety
+    // incidents are enabled.
+    api::jobs::safety_escalator::schedule(&scheduler, ctx).await?;
 
     scheduler.start().await?;
 
