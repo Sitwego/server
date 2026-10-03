@@ -1,4 +1,5 @@
-//! Paging on-call by SMS, and the escalation ladder.
+//! Paging on-call by SMS (Twilio, or Africa's Talking), and the escalation
+//! ladder.
 //!
 //! One code path serves both the immediate page (spawned right after an alert
 //! opens an incident) and the 15-second escalator sweep, so a crash between
@@ -19,11 +20,14 @@
 
 use std::sync::Arc;
 
-use sms_api::{AfricasTalkingClient, SmsMessage, SmsReceipt, SmsSender};
+use sms_api::{
+    AfricasTalkingClient, SmsMessage, SmsReceipt, SmsSender, TwilioClient,
+};
 use tracing::{error, info, warn};
 use utils::gen_strings::ulid_string;
 
 use crate::APIContext;
+use crate::config::config::SafetySmsProvider;
 use crate::queries::safety::{
     EscalationCandidate, OncallRow, SafetyConfigRow, SafetyQueries,
 };
@@ -226,9 +230,78 @@ fn recipients_json(
         .collect()
 }
 
-/// Sends one SMS to every given on-call person through Africa's Talking.
-/// `Err` carries a reason fit for the timeline.
+/// Sends one SMS to every given on-call person through the configured
+/// provider (`SAFETY_SMS_PROVIDER`, Twilio by default). `Err` carries a
+/// reason fit for the timeline; a per-recipient failure is a receipt with
+/// `success: false` instead, so one bad number never stops the others.
 pub async fn send_sms(
+    ctx: &Arc<APIContext>,
+    to: &[OncallRow],
+    message: String,
+) -> Result<Vec<SmsReceipt>, String> {
+    match ctx.config.safety_sms_provider {
+        SafetySmsProvider::Twilio => send_twilio(ctx, to, message).await,
+        SafetySmsProvider::AfricasTalking => {
+            send_africas_talking(ctx, to, message).await
+        }
+    }
+}
+
+async fn send_twilio(
+    ctx: &Arc<APIContext>,
+    to: &[OncallRow],
+    message: String,
+) -> Result<Vec<SmsReceipt>, String> {
+    let config = &ctx.config;
+    let from = config
+        .safety_sms_sender_id
+        .clone()
+        .or_else(|| config.twilio_from_number.clone())
+        .filter(|s| !s.is_empty())
+        .ok_or("sms_not_configured (TWILIO_FROM_NUMBER)")?;
+    if config.twilio_account_sid.is_empty()
+        || config.twilio_auth_token.is_empty()
+    {
+        return Err(
+            "sms_not_configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN)"
+                .into(),
+        );
+    }
+    let client = TwilioClient::new(
+        config.twilio_account_sid.clone(),
+        config.twilio_auth_token.clone(),
+        from,
+    );
+    // One request per person: Twilio's client stops at the first failure,
+    // and a mistyped number must not keep the rest of the rota from a page.
+    let mut receipts = Vec::with_capacity(to.len());
+    for person in to {
+        let sent = client
+            .send(SmsMessage {
+                to: vec![person.phone.clone()],
+                message: message.clone(),
+                from: None,
+            })
+            .await;
+        match sent {
+            Ok(r) => receipts.extend(r),
+            Err(err) => {
+                warn!(tag = "safety", oncall_id = person.id, error = %err,
+                    "Twilio rejected a page");
+                receipts.push(SmsReceipt {
+                    to: person.phone.clone(),
+                    message_id: None,
+                    status: format!("failed: {err}"),
+                    cost: None,
+                    success: false,
+                });
+            }
+        }
+    }
+    Ok(receipts)
+}
+
+async fn send_africas_talking(
     ctx: &Arc<APIContext>,
     to: &[OncallRow],
     message: String,

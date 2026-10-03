@@ -131,14 +131,23 @@ pub struct Config {
     /// Base URL of the admin dashboard, for the link in on-call pages.
     #[serde(default = "default_safety_admin_url")]
     pub safety_admin_url: String,
+    /// Which SMS provider pages on-call: `twilio` (default, reusing the
+    /// account that already sends OTPs) or `africastalking`.
+    #[serde(default)]
+    pub safety_sms_provider: SafetySmsProvider,
+    /// The Twilio number (E.164) or messaging service SID pages are sent
+    /// from. Required when the provider is Twilio.
+    #[serde(default)]
+    pub twilio_from_number: Option<String>,
     /// Africa's Talking credentials (`AT_USERNAME`, `AT_API_KEY`), used to
-    /// page on-call by SMS.
+    /// page on-call when `SAFETY_SMS_PROVIDER=africastalking`.
     #[serde(default)]
     pub at_username: Option<String>,
     #[serde(default)]
     pub at_api_key: Option<String>,
-    /// A registered alphanumeric sender id for safety pages. Omitted, Africa's
-    /// Talking sends from its shared short code.
+    /// Overrides the sender for safety pages: an alphanumeric sender id or
+    /// short code. Omitted, Twilio sends from `TWILIO_FROM_NUMBER` and Africa's
+    /// Talking from its shared short code.
     #[serde(default)]
     pub safety_sms_sender_id: Option<String>,
     /// Smallest withdrawal in whole KES. Exists because every B2C call carries
@@ -221,6 +230,16 @@ fn default_referral_reward_value() -> f64 {
 
 fn default_reservation_ttl_minutes() -> i64 {
     30
+}
+
+/// The SMS provider used to page the safety on-call rota.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SafetySmsProvider {
+    #[default]
+    Twilio,
+    #[serde(alias = "africas_talking", alias = "at")]
+    AfricasTalking,
 }
 
 fn default_safety_admin_url() -> String {
