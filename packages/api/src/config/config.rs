@@ -131,6 +131,11 @@ pub struct Config {
     /// Base URL of the admin dashboard, for the link in on-call pages.
     #[serde(default = "default_safety_admin_url")]
     pub safety_admin_url: String,
+    /// How on-call is paged, comma-separated: `call` (a Twilio voice call
+    /// reading the alert out) and/or `sms`. Default both; each person gets
+    /// every channel and the page counts if any got through.
+    #[serde(default = "default_safety_page_channels")]
+    pub safety_page_channels: String,
     /// Which SMS provider pages on-call: `twilio` (default, reusing the
     /// account that already sends OTPs) or `africastalking`.
     #[serde(default)]
@@ -240,6 +245,10 @@ pub enum SafetySmsProvider {
     Twilio,
     #[serde(alias = "africas_talking", alias = "at")]
     AfricasTalking,
+}
+
+fn default_safety_page_channels() -> String {
+    "call,sms".to_string()
 }
 
 fn default_safety_admin_url() -> String {

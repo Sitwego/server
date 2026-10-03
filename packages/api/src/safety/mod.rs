@@ -353,6 +353,115 @@ pub fn rider_safe_message(incident_id: &str, admin_url: &str) -> String {
     )
 }
 
+/// A way of reaching someone on the rota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PageChannel {
+    /// A Twilio voice call reading the alert out.
+    Call,
+    Sms,
+}
+
+impl PageChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Sms => "sms",
+        }
+    }
+}
+
+/// Parses `SAFETY_PAGE_CHANNELS` ("call,sms"). Unknown entries are ignored;
+/// an empty or useless value falls back to both, because configuring paging
+/// down to nothing must not be possible by typo.
+pub fn page_channels(raw: &str) -> Vec<PageChannel> {
+    let mut channels = Vec::new();
+    for part in raw.split(',').map(|p| p.trim().to_ascii_lowercase()) {
+        let channel = match part.as_str() {
+            "call" | "voice" => PageChannel::Call,
+            "sms" | "text" => PageChannel::Sms,
+            _ => continue,
+        };
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+    if channels.is_empty() {
+        vec![PageChannel::Call, PageChannel::Sms]
+    } else {
+        channels
+    }
+}
+
+/// "KDX 117E" -> "K, D, X, 1, 1, 7, E": text-to-speech reads a plate as a
+/// word otherwise, and a plate is no use unless it can be written down.
+pub fn spell(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a page call says. Read three times by the call, so it leads with
+/// what to do and keeps the details short.
+pub fn page_speech(
+    incident_id: &str,
+    tier: i16,
+    snapshot: &IncidentSnapshot,
+) -> String {
+    let opening = match tier {
+        1 => "Sitwego safety alert.",
+        _ => "Sitwego safety alert, escalated. Nobody has acknowledged it yet.",
+    };
+    let vehicle = [
+        snapshot.vehicle_colour.as_deref(),
+        snapshot.vehicle_make.as_deref(),
+        snapshot.vehicle_model.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    let mut parts = vec![
+        opening.to_string(),
+        format!("Rider {} has asked for help.", snapshot.rider_name),
+    ];
+    match (snapshot.plate.as_deref(), vehicle.is_empty()) {
+        (Some(plate), false) => {
+            parts.push(format!("Car {}, a {vehicle}.", spell(plate)))
+        }
+        (Some(plate), true) => parts.push(format!("Car {}.", spell(plate))),
+        (None, false) => parts.push(format!("A {vehicle}.")),
+        (None, true) => {}
+    }
+    if let (Some(from), Some(to)) = (
+        snapshot.pickup.as_ref().and_then(|p| p.label.as_deref()),
+        snapshot.dropoff.as_ref().and_then(|p| p.label.as_deref()),
+    ) {
+        parts.push(format!("From {from} to {to}."));
+    }
+    parts.push(format!(
+        "Incident {}. Open the safety dashboard now and acknowledge it.",
+        spell(&short_id(incident_id))
+    ));
+    parts.join(" ")
+}
+
+pub fn rider_safe_speech(incident_id: &str) -> String {
+    format!(
+        "Sitwego safety. The rider in incident {} has marked themselves safe. Please still review it on the safety dashboard.",
+        spell(&short_id(incident_id))
+    )
+}
+
+pub fn test_speech(name: &str, tier: i16) -> String {
+    format!(
+        "This is a Sitwego safety test call for {name}, tier {tier}. No action is needed. Goodbye."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::IncidentStatus::*;
@@ -529,5 +638,41 @@ mod tests {
             page_message("01j9zq3x7k2m4n6p8r0t1v3x5z", 1, &s, "x"),
             "SITWEGO SOS 1V3X5Z: Ali in unknown car. Open x/safety/01j9zq3x7k2m4n6p8r0t1v3x5z"
         );
+    }
+
+    #[test]
+    fn channels_parse_and_never_end_up_empty() {
+        assert_eq!(
+            page_channels("call,sms"),
+            vec![PageChannel::Call, PageChannel::Sms]
+        );
+        assert_eq!(page_channels(" SMS "), vec![PageChannel::Sms]);
+        assert_eq!(page_channels("voice, call"), vec![PageChannel::Call]);
+        assert_eq!(
+            page_channels(""),
+            vec![PageChannel::Call, PageChannel::Sms]
+        );
+        assert_eq!(
+            page_channels("pigeon"),
+            vec![PageChannel::Call, PageChannel::Sms]
+        );
+    }
+
+    #[test]
+    fn plates_are_spelled_out() {
+        assert_eq!(spell("KDX 117E"), "K, D, X, 1, 1, 7, E");
+        assert_eq!(spell("1v3x5z"), "1, V, 3, X, 5, Z");
+    }
+
+    #[test]
+    fn page_speech_leads_with_the_alert_and_spells_the_plate() {
+        let speech = page_speech("01j9zq3x7k2m4n6p8r0t1v3x5z", 1, &snapshot());
+        assert_eq!(
+            speech,
+            "Sitwego safety alert. Rider Wanjiru has asked for help. \
+             Car K, D, A, 1, 2, 3, X, a White Toyota Axio. From Westlands to Kilimani. \
+             Incident 1, V, 3, X, 5, Z. Open the safety dashboard now and acknowledge it."
+        );
+        assert!(page_speech("x", 2, &snapshot()).contains("escalated"));
     }
 }

@@ -366,40 +366,17 @@ struct TestPageBody {
     oncall_id: i32,
 }
 
-#[derive(Debug, Serialize)]
-struct TestPageResult {
-    delivered: bool,
-    status: Option<String>,
-    error: Option<String>,
-}
-
-/// Sends a test SMS to one person on the rota. A provider failure is a
-/// result to show the admin, not an HTTP error.
+/// Sends a test page (call and/or SMS) to one person on the rota. Provider
+/// failures are part of the result to show the admin, not an HTTP error.
 async fn test_page(
     headers: HeaderMap,
     Extension(ctx): Extension<Arc<APIContext>>,
     Json(body): Json<TestPageBody>,
-) -> Result<Json<TestPageResult>, AppError> {
+) -> Result<Json<paging::RecipientResult>, AppError> {
     let actor = actor(&headers)?;
     let person =
         ctx.db.oncall_by_id(body.oncall_id).await?.ok_or_else(|| {
             AppError::NotFound("On-call entry not found".into())
         })?;
-    Ok(Json(
-        match paging::send_test_page(&ctx, &person, &actor).await {
-            Ok(receipts) => {
-                let receipt = receipts.first();
-                TestPageResult {
-                    delivered: receipt.is_some_and(|r| r.success),
-                    status: receipt.map(|r| r.status.clone()),
-                    error: None,
-                }
-            }
-            Err(reason) => TestPageResult {
-                delivered: false,
-                status: None,
-                error: Some(reason),
-            },
-        },
-    ))
+    Ok(Json(paging::send_test_page(&ctx, &person, &actor).await))
 }
