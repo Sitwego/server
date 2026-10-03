@@ -140,6 +140,29 @@ impl SmsSender for AfricasTalkingClient {
 
 // ── Twilio ────────────────────────────────────────────────────────────────────
 
+/// Twilio answers a rejected message with a JSON body carrying its own error
+/// code and reason (e.g. 21608, unverified number on a trial account). The
+/// generated client only shows the HTTP status, which says nothing useful, so
+/// a response error is turned into `Send("Twilio 21608: ...")` instead.
+fn twilio_error(err: openapi::apis::Error<CreateMessageError>) -> SmsError {
+    match err {
+        openapi::apis::Error::ResponseError(rc) => {
+            let body: serde_json::Value =
+                serde_json::from_str(&rc.content).unwrap_or_default();
+            let message = body["message"].as_str().unwrap_or(&rc.content);
+            match body["code"].as_i64() {
+                Some(code) => {
+                    SmsError::Send(format!("Twilio {code}: {message}"))
+                }
+                None => {
+                    SmsError::Send(format!("Twilio {}: {message}", rc.status))
+                }
+            }
+        }
+        other => SmsError::Twilio(other),
+    }
+}
+
 /// Client for the [Twilio SMS REST API](https://www.twilio.com/docs/sms/api),
 /// backed by the generated `openapi` crate at `/home/john/twilio`.
 #[derive(Debug, Clone)]
@@ -226,7 +249,8 @@ impl SmsSender for TwilioClient {
                     &self.config,
                     params,
                 )
-                .await?;
+                .await
+                .map_err(twilio_error)?;
 
             if let Some(Some(ref err_msg)) = result.error_message {
                 tracing::warn!(
