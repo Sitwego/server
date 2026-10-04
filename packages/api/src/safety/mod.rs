@@ -403,18 +403,28 @@ pub fn spell(text: &str) -> String {
         .join(", ")
 }
 
-/// What a page call says. Read three times by the call, so it leads with
-/// what to do and keeps the details short.
-pub fn page_speech(
-    incident_id: &str,
-    tier: i16,
-    snapshot: &IncidentSnapshot,
-) -> String {
-    let opening = match tier {
-        1 => "Sitwego safety alert.",
-        _ => "Sitwego safety alert, escalated. Nobody has acknowledged it yet.",
-    };
-    let vehicle = [
+/// "just now", "1 minute", "3 minutes": how long, said aloud.
+fn spoken_age(seconds: i64) -> String {
+    match seconds.max(0) / 60 {
+        0 => "under a minute".to_string(),
+        1 => "1 minute".to_string(),
+        m => format!("{m} minutes"),
+    }
+}
+
+/// "90 seconds" under two minutes (where the exact figure matters), else
+/// whole minutes.
+fn spoken_countdown(seconds: i64) -> String {
+    let s = seconds.max(0);
+    if s < 120 {
+        format!("{s} seconds")
+    } else {
+        format!("{} minutes", s / 60)
+    }
+}
+
+fn vehicle_words(snapshot: &IncidentSnapshot) -> String {
+    [
         snapshot.vehicle_colour.as_deref(),
         snapshot.vehicle_make.as_deref(),
         snapshot.vehicle_model.as_deref(),
@@ -423,43 +433,104 @@ pub fn page_speech(
     .flatten()
     .filter(|s| !s.trim().is_empty())
     .collect::<Vec<_>>()
-    .join(" ");
-    let mut parts = vec![
-        opening.to_string(),
-        format!("Rider {} has asked for help.", snapshot.rider_name),
-    ];
-    match (snapshot.plate.as_deref(), vehicle.is_empty()) {
-        (Some(plate), false) => {
-            parts.push(format!("Car {}, a {vehicle}.", spell(plate)))
-        }
-        (Some(plate), true) => parts.push(format!("Car {}.", spell(plate))),
-        (None, false) => parts.push(format!("A {vehicle}.")),
-        (None, true) => {}
+    .join(" ")
+}
+
+/// What a page call says, as parts read with a pause between them; the call
+/// plays the whole set three times. Built to be acted on in ~15 seconds:
+///
+/// 1. urgency first (the first words are often lost while answering), and
+///    for tiers 2 and 3, that the previous tier did not respond;
+/// 2. who and which car (plate letter by letter), the trip, and for tier 1
+///    how long the rider has been waiting;
+/// 3. what to do, and what happens if nobody does.
+///
+/// `open_for_s` is how long the incident has gone unacknowledged;
+/// `next_tier_in_s` is when the next tier will be paged, if there is one.
+pub fn page_speech(
+    tier: i16,
+    snapshot: &IncidentSnapshot,
+    open_for_s: i64,
+    next_tier_in_s: Option<i64>,
+) -> Vec<String> {
+    let waited = spoken_age(open_for_s);
+    let opening = match tier {
+        1 => "Urgent. Sitwego safety alert. A rider needs help.".to_string(),
+        2 => format!(
+            "Urgent. Sitwego safety alert, escalated. No one has acknowledged it for {waited}. You are now the responder."
+        ),
+        _ => format!(
+            "Urgent. Sitwego safety alert, escalated to you as manager. No one has acknowledged it for {waited}."
+        ),
+    };
+
+    let mut details = vec![format!("Rider: {}.", snapshot.rider_name)];
+    if let Some(plate) =
+        snapshot.plate.as_deref().filter(|p| !p.trim().is_empty())
+    {
+        details.push(format!("Car: {}.", spell(plate)));
+    }
+    let vehicle = vehicle_words(snapshot);
+    if !vehicle.is_empty() {
+        details.push(format!("A {vehicle}."));
     }
     if let (Some(from), Some(to)) = (
         snapshot.pickup.as_ref().and_then(|p| p.label.as_deref()),
         snapshot.dropoff.as_ref().and_then(|p| p.label.as_deref()),
     ) {
-        parts.push(format!("From {from} to {to}."));
+        details.push(format!("Trip from {from} to {to}."));
     }
-    parts.push(format!(
-        "Incident {}. Open the safety dashboard now and acknowledge it.",
-        spell(&short_id(incident_id))
-    ));
-    parts.join(" ")
+    if tier == 1 {
+        details.push(if open_for_s < 60 {
+            "Alert raised just now.".to_string()
+        } else {
+            format!("Alert raised {waited} ago.")
+        });
+    }
+
+    let next = match (tier, next_tier_in_s) {
+        (1, Some(s)) => format!(
+            " If no one acknowledges, the backup will be called in {}.",
+            spoken_countdown(s)
+        ),
+        (2, Some(s)) => format!(
+            " If no one acknowledges, the manager will be called in {}.",
+            spoken_countdown(s)
+        ),
+        _ => String::new(),
+    };
+    let action =
+        format!("Open the Sitwego safety dashboard now and acknowledge.{next}");
+
+    vec![opening, details.join(" "), action]
 }
 
-pub fn rider_safe_speech(incident_id: &str) -> String {
-    format!(
-        "Sitwego safety. The rider in incident {} has marked themselves safe. Please still review it on the safety dashboard.",
-        spell(&short_id(incident_id))
-    )
+/// Tier 1 is told to stand down. Names the car, which is how the agent knows
+/// the incident; the incident number is unreadable on a call.
+pub fn rider_safe_speech(snapshot: &IncidentSnapshot) -> Vec<String> {
+    let car = snapshot
+        .plate
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" in car {}", spell(p)))
+        .unwrap_or_default();
+    vec![
+        "Sitwego safety update.".to_string(),
+        format!(
+            "The rider {}{car} has marked themselves safe.",
+            snapshot.rider_name
+        ),
+        "Please still review the incident on the Sitwego safety dashboard."
+            .to_string(),
+    ]
 }
 
-pub fn test_speech(name: &str, tier: i16) -> String {
-    format!(
-        "This is a Sitwego safety test call for {name}, tier {tier}. No action is needed. Goodbye."
-    )
+pub fn test_speech(name: &str, tier: i16) -> Vec<String> {
+    vec![
+        "This is a Sitwego safety test call.".to_string(),
+        format!("It is for {name}, on call at tier {tier}."),
+        "No action is needed. Goodbye.".to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -665,14 +736,60 @@ mod tests {
     }
 
     #[test]
-    fn page_speech_leads_with_the_alert_and_spells_the_plate() {
-        let speech = page_speech("01j9zq3x7k2m4n6p8r0t1v3x5z", 1, &snapshot());
+    fn tier1_speech_leads_with_urgency_and_says_when_the_backup_is_called() {
+        let parts = page_speech(1, &snapshot(), 70, Some(20));
         assert_eq!(
-            speech,
-            "Sitwego safety alert. Rider Wanjiru has asked for help. \
-             Car K, D, A, 1, 2, 3, X, a White Toyota Axio. From Westlands to Kilimani. \
-             Incident 1, V, 3, X, 5, Z. Open the safety dashboard now and acknowledge it."
+            parts,
+            vec![
+                "Urgent. Sitwego safety alert. A rider needs help.",
+                "Rider: Wanjiru. Car: K, D, A, 1, 2, 3, X. A White Toyota Axio. \
+                 Trip from Westlands to Kilimani. Alert raised 1 minute ago.",
+                "Open the Sitwego safety dashboard now and acknowledge. \
+                 If no one acknowledges, the backup will be called in 20 seconds.",
+            ]
         );
-        assert!(page_speech("x", 2, &snapshot()).contains("escalated"));
+        assert!(
+            page_speech(1, &snapshot(), 5, Some(85))[1]
+                .ends_with("Alert raised just now.")
+        );
+    }
+
+    #[test]
+    fn escalated_speech_says_who_failed_to_respond_and_what_is_next() {
+        let t2 = page_speech(2, &snapshot(), 125, Some(55));
+        assert!(t2[0].contains("No one has acknowledged it for 2 minutes. You are now the responder."));
+        assert!(!t2[1].contains("Alert raised"));
+        assert!(t2[2].ends_with("the manager will be called in 55 seconds."));
+
+        let t3 = page_speech(3, &snapshot(), 190, None);
+        assert!(t3[0].contains("escalated to you as manager"));
+        assert_eq!(
+            t3[2],
+            "Open the Sitwego safety dashboard now and acknowledge."
+        );
+    }
+
+    #[test]
+    fn speech_survives_missing_details() {
+        let s = IncidentSnapshot {
+            rider_name: "Ali".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            page_speech(1, &s, 0, None)[1],
+            "Rider: Ali. Alert raised just now."
+        );
+        assert_eq!(
+            rider_safe_speech(&s)[1],
+            "The rider Ali has marked themselves safe."
+        );
+    }
+
+    #[test]
+    fn countdowns_read_naturally() {
+        assert_eq!(spoken_countdown(90), "90 seconds");
+        assert_eq!(spoken_countdown(240), "4 minutes");
+        assert_eq!(spoken_age(59), "under a minute");
+        assert_eq!(spoken_age(185), "3 minutes");
     }
 }

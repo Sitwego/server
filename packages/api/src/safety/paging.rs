@@ -53,7 +53,8 @@ const CALL_RING_SECS: u32 = 30;
 /// What a page says, written once for each channel.
 pub struct PageContent {
     pub sms: String,
-    pub speech: String,
+    /// Read with a pause between parts; the whole set plays three times.
+    pub speech: Vec<String>,
 }
 
 /// One channel's attempt at one person.
@@ -124,7 +125,7 @@ async fn escalate_incident(
             }
         };
     for tier in due.into_iter().filter(|t| !done.contains(t)) {
-        page_tier(ctx, incident, tier).await;
+        page_tier(ctx, incident, tier, config).await;
     }
 }
 
@@ -132,6 +133,7 @@ async fn page_tier(
     ctx: &Arc<APIContext>,
     incident: &EscalationCandidate,
     tier: i16,
+    config: &SafetyConfigRow,
 ) {
     let round = incident.reopen_count;
     let lock_key = format!("safety:page:{}:{round}:{tier}", incident.id);
@@ -158,7 +160,12 @@ async fn page_tier(
             &snapshot,
             &ctx.config.safety_admin_url,
         ),
-        speech: page_speech(&incident.id, tier, &snapshot),
+        speech: page_speech(
+            tier,
+            &snapshot,
+            incident.open_for_s,
+            next_tier_in(tier, incident.open_for_s, config),
+        ),
     };
 
     let oncall = match ctx.db.oncall(Some(tier), true).await {
@@ -212,6 +219,20 @@ async fn page_tier(
         )
         .await;
     }
+}
+
+/// Seconds until the tier after `tier` is paged, or `None` after the last.
+fn next_tier_in(
+    tier: i16,
+    open_for_s: i64,
+    config: &SafetyConfigRow,
+) -> Option<i64> {
+    let at = match tier {
+        1 => i64::from(config.escalate_tier2_after_s),
+        2 => i64::from(config.escalate_tier3_after_s),
+        _ => return None,
+    };
+    Some((at - open_for_s).max(0))
 }
 
 /// "call: Twilio 13227 ...; sms: Twilio 21612 ..." for the timeline line.
@@ -362,13 +383,20 @@ fn xml_escape(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// How many times a page call reads its message.
+const CALL_REPEATS: usize = 3;
+
 /// The TwiML for a page call: a short pause (people say "hello" first), then
-/// the alert three times. Inline, so Twilio needs no webhook into us.
-pub fn call_twiml(speech: &str) -> String {
-    format!(
-        r#"<Response><Pause length="1"/><Say voice="Polly.Amy" loop="3">{}</Say></Response>"#,
-        xml_escape(speech)
-    )
+/// the parts with a one-second pause between each, the whole set three
+/// times. Inline, so Twilio needs no webhook into us.
+pub fn call_twiml(parts: &[String]) -> String {
+    let once = parts
+        .iter()
+        .map(|p| format!(r#"<Say voice="Polly.Amy">{}</Say>"#, xml_escape(p)))
+        .collect::<Vec<_>>()
+        .join(r#"<Pause length="1"/>"#);
+    let body = vec![once; CALL_REPEATS].join(r#"<Pause length="2"/>"#);
+    format!(r#"<Response><Pause length="1"/>{body}</Response>"#)
 }
 
 /// Rings `to` from `TWILIO_FROM_NUMBER` and reads `speech`. Returns the call
@@ -377,7 +405,7 @@ pub fn call_twiml(speech: &str) -> String {
 async fn place_call(
     ctx: &Arc<APIContext>,
     to: &str,
-    speech: &str,
+    speech: &[String],
 ) -> Result<String, String> {
     let (sid, token) = twilio_credentials(ctx)?;
     let from = ctx
@@ -530,9 +558,14 @@ pub async fn notify_rider_safe(
             return;
         }
     };
+    // The call names the car, so it needs the incident's snapshot.
+    let snapshot: IncidentSnapshot = match ctx.db.incident(incident_id).await {
+        Ok(Some(row)) => row.snapshot(),
+        _ => IncidentSnapshot::default(),
+    };
     let content = PageContent {
         sms: rider_safe_message(incident_id, &ctx.config.safety_admin_url),
-        speech: rider_safe_speech(incident_id),
+        speech: rider_safe_speech(&snapshot),
     };
     let results = deliver(ctx, &oncall, &content).await;
     let delivered = results.iter().any(|r| r.delivered);
@@ -616,11 +649,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twiml_escapes_and_repeats() {
-        let xml = call_twiml("Rider <Ann> & co");
-        assert!(xml.contains(r#"loop="3""#));
+    fn twiml_escapes_pauses_and_repeats() {
+        let xml = call_twiml(&["Urgent.".into(), "Rider <Ann> & co".into()]);
+        assert!(xml.starts_with(r#"<Response><Pause length="1"/><Say"#));
         assert!(xml.contains("Rider &lt;Ann&gt; &amp; co"));
-        assert!(xml.starts_with("<Response><Pause"));
+        // Three plays of two parts, a pause between parts and between plays.
+        assert_eq!(xml.matches("<Say ").count(), 6);
+        assert_eq!(xml.matches(r#"<Pause length="1"/>"#).count(), 1 + 3);
+        assert_eq!(xml.matches(r#"<Pause length="2"/>"#).count(), 2);
+    }
+
+    fn config(t2: i32, t3: i32) -> SafetyConfigRow {
+        SafetyConfigRow {
+            escalate_tier2_after_s: t2,
+            escalate_tier3_after_s: t3,
+            ..default_config()
+        }
+    }
+
+    #[test]
+    fn next_tier_countdown_uses_the_configured_timings() {
+        assert_eq!(next_tier_in(1, 10, &config(90, 180)), Some(80));
+        assert_eq!(next_tier_in(2, 100, &config(90, 180)), Some(80));
+        assert_eq!(next_tier_in(1, 200, &config(90, 180)), Some(0));
+        assert_eq!(next_tier_in(3, 200, &config(90, 180)), None);
     }
 
     fn result(channels: Vec<(PageChannel, bool, &str)>) -> RecipientResult {
