@@ -147,11 +147,21 @@ pub struct NearbyDriverWithStat {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DriverLocation {
+    /// When the device took the fix, by the device's own clock.
     pub timestamp: TimeStamp,
     pub location: GeoPoint,
     pub distance: Option<Meters>,
     pub driver_id: DriverId,
     pub vehicle_category: VehicleCategory,
+    /// When the server received the fix. Absent on records written before
+    /// this field existed; those are rewritten by the driver's next ping.
+    #[serde(default)]
+    pub received_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub accuracy_m: Option<f64>,
+    /// Degrees clockwise from north, from the last fix that moved.
+    #[serde(default)]
+    pub heading: Option<f64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

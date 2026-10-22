@@ -50,6 +50,16 @@ pub enum RideRequestStatus {
     #[sea_orm(string_value = "Failed")]
     Failed,
 }
+
+impl RideRequestStatus {
+    /// Between a driver accepting the ride and it ending.
+    pub const ON_TRIP: [RideRequestStatus; 4] = [
+        RideRequestStatus::Accepted,
+        RideRequestStatus::Arrived,
+        RideRequestStatus::Waitingforrider,
+        RideRequestStatus::Inprogress,
+    ];
+}
 // Entity definition
 #[derive(
     Clone, Debug, Default, PartialEq, DeriveEntityModel, Serialize, Deserialize,

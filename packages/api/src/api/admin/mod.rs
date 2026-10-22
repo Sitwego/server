@@ -23,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use chrono::{DateTime, Utc};
 use redis_store::r_types::AppError;
 use sea_orm::Iterable;
 use sea_orm::prelude::{DateTimeWithTimeZone, Decimal};
@@ -30,15 +31,18 @@ use serde::{Deserialize, Serialize};
 use utils::hashing_algo::extract_contact_info;
 
 use crate::APIContext;
+use crate::dispatch::presence::{self, Availability, count_online_drivers};
 use crate::queries::admin::docs::{AdminDocuments, DocKind};
-use crate::queries::admin::drivers::AdminDrivers;
+use crate::queries::admin::drivers::{AdminDrivers, LiveDriverDetail};
 use crate::queries::bussines::SubscriptionsPlans;
 use crate::queries::docs::Documents;
 use crate::queries::drivers::DriverQueries;
 use crate::queries::referral::{ReferralQueries, RewardOutcome};
+use crate::schemas::docs::VehicleClass;
 use crate::schemas::docs::{DocumentRejectReason, DocumentReviewStatus};
 use crate::schemas::referral_rewards::ReferralRewardType;
-use crate::types::{DriverId, VehicleCategory};
+use crate::types::{DriverId, DriverLocation, VehicleCategory};
+use utils::collections::FxHashMap;
 
 /// Gate the admin plane on the shared internal token. This is transport-level
 /// trust between the BFF and the core — the BFF has already authenticated the
@@ -91,6 +95,9 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         // --- driver directory ---
         .route("/admin/drivers", get(list_drivers))
         .route("/admin/drivers/stats", get(driver_counts))
+        .route("/admin/drivers/online", get(online_drivers))
+        .route("/admin/drivers/live", get(live_drivers))
+        .route("/admin/subscriptions/stats", get(subscription_counts))
         .route("/admin/drivers/{driver_id}/profile", get(driver_profile))
         .route("/admin/drivers/{driver_id}/photo", get(driver_photo))
         .route(
@@ -367,6 +374,178 @@ async fn list_drivers(
         .await
         .map_err(|e| AppError::InternalError(e.to_string()))?;
     Ok(Json(drivers).into_response())
+}
+
+/// What a dashboard figure can be compared against. Nothing records past
+/// presence or subscription state, so there is no earlier value to set a
+/// current count beside, and the clients show no change badge rather than an
+/// invented one.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Comparison {
+    Unavailable { reason: &'static str },
+}
+
+const NO_HISTORY: Comparison = Comparison::Unavailable {
+    reason: "no_history",
+};
+
+#[derive(Debug, Serialize)]
+struct OnlineDriversResponse {
+    online: u64,
+    as_of: DateTime<Utc>,
+    comparison: Comparison,
+}
+
+/// Drivers online right now; see [`count_online_drivers`] for what counts.
+async fn online_drivers(
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let as_of = Utc::now();
+    let online = count_online_drivers(
+        &ctx.redis,
+        &ctx.driver_pool_manager,
+        &ctx.db,
+        as_of,
+    )
+    .await?;
+    Ok(Json(OnlineDriversResponse {
+        online,
+        as_of,
+        comparison: NO_HISTORY,
+    })
+    .into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct LiveDriversResponse {
+    as_of: DateTime<Utc>,
+    drivers: Vec<LiveDriver>,
+}
+
+#[derive(Debug, Serialize)]
+struct LiveDriver {
+    id: String,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    has_photo: bool,
+    vehicle_class: Option<&'static str>,
+    plate_number: Option<String>,
+    availability: Availability,
+    location: Option<LiveLocation>,
+}
+
+#[derive(Debug, Serialize)]
+struct LiveLocation {
+    lat: f64,
+    lng: f64,
+    heading: Option<f64>,
+    accuracy_m: Option<f64>,
+    /// Server receive time; a fix without one is not reported at all, since
+    /// its age cannot be told.
+    received_at: DateTime<Utc>,
+}
+
+impl LiveLocation {
+    fn from_fix(fix: DriverLocation) -> Option<Self> {
+        let (lat, lng) = (fix.location.lat.0, fix.location.lon.0);
+        // (0, 0) is what an app sends before it has a fix, not a place a
+        // driver in Kenya can be.
+        let valid = lat.is_finite()
+            && lng.is_finite()
+            && lat.abs() <= 90.0
+            && lng.abs() <= 180.0
+            && !(lat == 0.0 && lng == 0.0);
+        if !valid {
+            return None;
+        }
+        Some(Self {
+            lat,
+            lng,
+            heading: fix.heading.filter(|h| h.is_finite()),
+            accuracy_m: fix.accuracy_m.filter(|a| a.is_finite() && *a >= 0.0),
+            received_at: fix.received_at?,
+        })
+    }
+}
+
+fn vehicle_class_label(class: VehicleClass) -> &'static str {
+    match class {
+        VehicleClass::Car => "cab",
+        VehicleClass::Auto => "tuk_tuk",
+        VehicleClass::Bike => "boda",
+    }
+}
+
+/// Every online driver with what the live map needs to place and label
+/// them. Contact details are deliberately absent; the detail view fetches
+/// them per driver through the profile endpoint.
+async fn live_drivers(
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let as_of = Utc::now();
+    let online = presence::online_drivers(
+        &ctx.redis,
+        &ctx.driver_pool_manager,
+        &ctx.db,
+        as_of,
+    )
+    .await?;
+    let ids: Vec<String> = online.iter().map(|d| d.driver_id.clone()).collect();
+    let mut details: FxHashMap<String, LiveDriverDetail> = ctx
+        .db
+        .live_driver_details(&ids)
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))?
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+
+    let drivers = online
+        .into_iter()
+        .map(|driver| {
+            let detail = details.remove(&driver.driver_id);
+            LiveDriver {
+                first_name: detail.as_ref().and_then(|d| d.first_name.clone()),
+                last_name: detail.as_ref().and_then(|d| d.last_name.clone()),
+                has_photo: detail.as_ref().is_some_and(|d| d.has_photo),
+                vehicle_class: detail
+                    .as_ref()
+                    .and_then(|d| d.vehicle_class)
+                    .map(vehicle_class_label),
+                plate_number: detail.and_then(|d| d.plate_number),
+                availability: driver.availability,
+                location: driver.location.and_then(LiveLocation::from_fix),
+                id: driver.driver_id,
+            }
+        })
+        .collect();
+
+    Ok(Json(LiveDriversResponse { as_of, drivers }).into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct SubscriptionStatsResponse {
+    active: u64,
+    as_of: DateTime<Utc>,
+    comparison: Comparison,
+}
+
+async fn subscription_counts(
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Response, AppError> {
+    let as_of = Utc::now();
+    let active = ctx
+        .db
+        .active_subscription_count()
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))?;
+    Ok(Json(SubscriptionStatsResponse {
+        active,
+        as_of,
+        comparison: NO_HISTORY,
+    })
+    .into_response())
 }
 
 #[derive(Debug, Serialize)]
@@ -1152,4 +1331,55 @@ async fn document_image(
         data,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, Utc};
+    use redis_store::r_types::{GeoPoint, Latitude, Longitude};
+
+    use super::LiveLocation;
+    use crate::types::{DriverId, DriverLocation, TimeStamp, VehicleCategory};
+
+    fn fix(lat: f64, lng: f64, received: bool) -> DriverLocation {
+        DriverLocation {
+            timestamp: TimeStamp(Utc::now()),
+            location: GeoPoint {
+                lat: Latitude(lat),
+                lon: Longitude(lng),
+            },
+            distance: None,
+            driver_id: DriverId("d".to_string()),
+            vehicle_category: VehicleCategory::Swift,
+            received_at: received.then(Utc::now),
+            accuracy_m: Some(-1.0),
+            heading: Some(f64::NAN),
+        }
+    }
+
+    #[test]
+    fn a_plausible_fix_is_reported() {
+        let loc = LiveLocation::from_fix(fix(-1.28, 36.81, true)).unwrap();
+        assert_eq!((loc.lat, loc.lng), (-1.28, 36.81));
+        assert_eq!(loc.accuracy_m, None, "negative accuracy is dropped");
+        assert_eq!(loc.heading, None, "a NaN heading is dropped");
+        assert!(Utc::now() - loc.received_at < Duration::seconds(5));
+    }
+
+    #[test]
+    fn placeholder_and_impossible_coordinates_are_not_reported() {
+        for (lat, lng) in
+            [(0.0, 0.0), (91.0, 36.8), (-1.28, 181.0), (f64::NAN, 36.8)]
+        {
+            assert!(
+                LiveLocation::from_fix(fix(lat, lng, true)).is_none(),
+                "({lat}, {lng}) must not reach the map"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fix_with_no_server_time_is_not_reported() {
+        assert!(LiveLocation::from_fix(fix(-1.28, 36.81, false)).is_none());
+    }
 }

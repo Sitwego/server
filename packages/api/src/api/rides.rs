@@ -99,6 +99,25 @@ pub struct DriverLocationUpdate {
     pub timestamp: TimeStamp,
 }
 
+/// Direction of travel into `current`, in degrees clockwise from north.
+///
+/// A bearing between two fixes closer than GPS noise points anywhere, so a
+/// driver standing still keeps the heading they arrived with. 10 m is the same
+/// jitter floor the in-progress location filter uses.
+fn heading_after(
+    last: Option<&DriverLocation>,
+    current: &GeoPoint,
+) -> Option<f64> {
+    let last = last?;
+    let from = Point::new(last.location.lon.0, last.location.lat.0);
+    let to = Point::new(current.lon.0, current.lat.0);
+    if Haversine::distance(from, to) >= 10.0 {
+        Some(Haversine::bearing(from, to))
+    } else {
+        last.heading
+    }
+}
+
 pub async fn update_location_coordinates(
     headers: HeaderMap,
     Extension(ctx): Extension<Arc<APIContext>>,
@@ -2713,12 +2732,20 @@ async fn process_ride_coordinates(params: RideParams) -> Result<(), AppError> {
             driver_new_locations
         };
 
+    let heading = heading_after(
+        driver_last_recorded_location.as_ref(),
+        &current_driver_location.lat_lng,
+    );
+
     let position_info = DriverLocation {
         timestamp: current_driver_location.timestamp,
         location: current_driver_location.lat_lng,
         driver_id: driver_id.clone(),
         vehicle_category,
         distance: current_driver_location.distance,
+        received_at: Some(Utc::now()),
+        accuracy_m: current_driver_location.accuracy.map(|a| a.0),
+        heading,
     };
 
     let accuracy_ok = current_driver_location
@@ -3361,5 +3388,54 @@ mod tests {
         let untouched = BookingPromotion::default();
         assert!(untouched.rejected.is_none());
         assert!(untouched.applied.is_none());
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    fn at(lat: f64, lon: f64) -> GeoPoint {
+        GeoPoint {
+            lat: Latitude(lat),
+            lon: Longitude(lon),
+        }
+    }
+
+    fn fix(lat: f64, lon: f64, heading: Option<f64>) -> DriverLocation {
+        DriverLocation {
+            timestamp: TimeStamp(Utc::now()),
+            location: at(lat, lon),
+            distance: None,
+            driver_id: DriverId("d".to_string()),
+            vehicle_category: VehicleCategory::Swift,
+            received_at: None,
+            accuracy_m: None,
+            heading,
+        }
+    }
+
+    #[test]
+    fn a_first_fix_has_no_heading() {
+        assert_eq!(heading_after(None, &at(-1.28, 36.81)), None);
+    }
+
+    #[test]
+    fn moving_north_heads_north() {
+        let h = heading_after(
+            Some(&fix(-1.2800, 36.81, None)),
+            &at(-1.2790, 36.81),
+        )
+        .expect("moved ~110 m");
+        assert!(h.abs() < 1.0 || (h - 360.0).abs() < 1.0, "got {h}");
+    }
+
+    #[test]
+    fn jitter_keeps_the_heading_it_arrived_with() {
+        let last = fix(-1.28, 36.81, Some(90.0));
+        assert_eq!(
+            heading_after(Some(&last), &at(-1.28002, 36.81)),
+            Some(90.0)
+        );
     }
 }

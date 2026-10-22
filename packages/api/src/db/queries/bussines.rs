@@ -79,6 +79,14 @@ pub trait SubscriptionsPlans {
         active: bool,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
+    /// Subscriptions an admin has not suspended, free trials included. The
+    /// flag is the accrual job's gate; `plan_end_date` is deliberately not
+    /// consulted because it only moves on payment. `driver_id` is UNIQUE, so
+    /// this is also the number of subscribed drivers.
+    fn active_subscription_count(
+        &self,
+    ) -> impl std::future::Future<Output = Result<u64>> + Send;
+
     /// Admin: directly set a subscription's `amount_due` (e.g. a manual credit
     /// or correction). Advances `last_accrued_at` to now so the next accrual run
     /// does not re-bill rides already accounted for in this adjustment.
@@ -425,6 +433,14 @@ impl SubscriptionsPlans for Database {
         })
         .await?;
         Ok(())
+    }
+
+    async fn active_subscription_count(&self) -> Result<u64> {
+        let count = subscriptions::Entity::find()
+            .filter(subscriptions::Column::IsPlanActive.eq(true))
+            .count(self.conn())
+            .await?;
+        Ok(count)
     }
 
     async fn set_plan_active(
