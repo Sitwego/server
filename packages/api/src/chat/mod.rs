@@ -11,4 +11,5 @@
 //! text frames (the client library cannot receive binary frames).
 
 pub mod frames;
+pub mod hub;
 pub mod quick_replies;
