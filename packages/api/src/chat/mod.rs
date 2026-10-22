@@ -12,5 +12,6 @@
 
 pub mod frames;
 pub mod hub;
+pub mod limits;
 pub mod presence;
 pub mod quick_replies;
