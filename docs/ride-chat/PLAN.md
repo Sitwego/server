@@ -222,7 +222,7 @@ All backend code goes in `packages/api/src/chat/`.
 3. Migration `ride_conversations` and `ride_conversation_messages` (adapted per §5):
    - a partial unique index for one open conversation per ride;
    - an index on `closed_at`.
-4. `chat/repo.rs`:
+4. `db/queries/ride_chat.rs` (`RideChatQueries` on `Database`, following the `online_tracking` / `safety` convention, not the originally planned `chat/repo.rs`):
    - `open_for_assignment` and `close` (idempotent);
    - `send`, implementing the spec's four-step transaction with a retry on unique violation;
    - `after(seq)`, `mark_read`, `current_for_ride`.
