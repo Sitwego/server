@@ -216,7 +216,6 @@ All backend code goes in `packages/api/src/chat/`.
 
 ### Phase 1 — Contract
 1. `chat/frames.rs`: serde tagged enums `ClientFrame` / `ServerFrame` and the spec's messages and enums. Add `docs/ride-chat/PROTOCOL.md` and golden fixtures in `tests/fixtures/ride_chat/*.json`, with a round-trip test.
-   Enable the axum `ws` feature in the workspace dependency.
 2. `chat/quick_replies.rs`: the allowed codes per role, plus English labels for push. Unit tests.
 
 ### Phase 2 — Database
@@ -243,7 +242,7 @@ All backend code goes in `packages/api/src/chat/`.
    - Subscribe, then load the backlog, deduping by `hw`.
    - The loop handles Send, Typing, Read and Ping, resyncs on lag, and enforces the JWT `exp` timer and the shutdown token.
    - Unit tests use an in-memory repo, hub and presence.
-10. `ws.rs`:
+10. `ws.rs` (this step enables the axum `ws` feature):
     - the upgrade handler **not** behind `auth_middleware`. It always upgrades, then authenticates with `Claims::decode_token` + the revocation check, closing **4401** on failure;
     - message-size limits;
     - JSON text-frame decode/encode adapters around `session`. A binary or undecodable frame gets close 4400;

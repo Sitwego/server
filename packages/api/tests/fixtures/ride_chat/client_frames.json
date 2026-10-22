@@ -1,0 +1,25 @@
+[
+  { "t": "join", "ride_id": "01JB2R6Y8Q0000000000000001", "last_seq": 0 },
+  {
+    "t": "join",
+    "ride_id": "01JB2R6Y8Q0000000000000001",
+    "conversation_id": "01JB2R6Y8Q00000000000000C1",
+    "last_seq": 12
+  },
+  {
+    "t": "send",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a70",
+    "kind": "text",
+    "body": "Niko gate ya pili, nimevaa koti jekundu"
+  },
+  {
+    "t": "send",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a71",
+    "kind": "quick_reply",
+    "body": "",
+    "quick_reply_code": "RIDER_COMING_OUT"
+  },
+  { "t": "typing" },
+  { "t": "read", "up_to_seq": 13 },
+  { "t": "ping", "nonce": 4294967295 }
+]

@@ -3,6 +3,7 @@ pub mod api_responses;
 pub mod auth_middleware;
 pub mod auth_token;
 pub mod cache;
+pub mod chat;
 pub mod config;
 pub mod db;
 pub mod dispatch;

@@ -1,0 +1,86 @@
+[
+  {
+    "t": "joined",
+    "conversation_id": "01JB2R6Y8Q00000000000000C1",
+    "backlog": [
+      {
+        "conversation_id": "01JB2R6Y8Q00000000000000C1",
+        "seq": 1,
+        "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a60",
+        "sender_role": "driver",
+        "kind": "quick_reply",
+        "body": "",
+        "quick_reply_code": "DRIVER_ARRIVED",
+        "created_at": 1761134400000
+      },
+      {
+        "conversation_id": "01JB2R6Y8Q00000000000000C1",
+        "seq": 2,
+        "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a70",
+        "sender_role": "rider",
+        "kind": "text",
+        "body": "Line one\nline two",
+        "created_at": 1761134405123
+      }
+    ],
+    "peer_read_seq": 1,
+    "writable": true,
+    "ping_interval_secs": 20
+  },
+  {
+    "t": "joined",
+    "conversation_id": "01JB2R6Y8Q00000000000000C1",
+    "backlog": [],
+    "peer_read_seq": 0,
+    "writable": false,
+    "ping_interval_secs": 20
+  },
+  {
+    "t": "message",
+    "conversation_id": "01JB2R6Y8Q00000000000000C1",
+    "seq": 3,
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a80",
+    "sender_role": "driver",
+    "kind": "text",
+    "body": "Nakuja, dakika mbili",
+    "created_at": 1761134410000
+  },
+  {
+    "t": "ack",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a70",
+    "seq": 2,
+    "created_at": 1761134405123
+  },
+  { "t": "peer_typing", "role": "rider" },
+  { "t": "peer_read", "role": "driver", "up_to_seq": 2 },
+  { "t": "pong", "nonce": 4294967295 },
+  { "t": "closed", "reason": "ride_ended" },
+  { "t": "closed", "reason": "reassigned" },
+  { "t": "closed", "reason": "reconnect" },
+  {
+    "t": "error",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a90",
+    "code": "rate_limited",
+    "retry_after_ms": 1500
+  },
+  {
+    "t": "error",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a91",
+    "code": "too_long"
+  },
+  {
+    "t": "error",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a92",
+    "code": "invalid_quick_reply"
+  },
+  {
+    "t": "error",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a93",
+    "code": "closed"
+  },
+  {
+    "t": "error",
+    "client_msg_id": "01929f6e-2c4a-7cc1-9a3e-4b1d2f5e6a94",
+    "code": "invalid"
+  }
+]
