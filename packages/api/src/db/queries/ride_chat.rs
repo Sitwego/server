@@ -189,6 +189,20 @@ pub trait RideChatQueries {
         ride_id: &str,
     ) -> impl Future<Output = Result<Option<ConversationRow>, AppError>> + Send;
 
+    /// The most recently opened conversation on the ride that `user_id` takes
+    /// part in, open or closed. Distinguishes a reassigned driver (their old,
+    /// closed conversation) from a stranger (none).
+    fn chat_latest_for_participant(
+        &self,
+        ride_id: &str,
+        user_id: &str,
+    ) -> impl Future<Output = Result<Option<ConversationRow>, AppError>> + Send;
+
+    fn chat_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> impl Future<Output = Result<Option<ConversationRow>, AppError>> + Send;
+
     fn chat_send(
         &self,
         conversation_id: &str,
@@ -287,6 +301,40 @@ impl RideChatQueries for Database {
                  LIMIT 1"
             ),
             vec![ride_id.into()],
+        ))
+        .one(self.conn())
+        .await
+        .map_err(db_err)
+    }
+
+    async fn chat_latest_for_participant(
+        &self,
+        ride_id: &str,
+        user_id: &str,
+    ) -> Result<Option<ConversationRow>, AppError> {
+        ConversationRow::find_by_statement(stmt(
+            &format!(
+                "SELECT {CONVERSATION_COLUMNS} FROM ride_conversations \
+                 WHERE ride_id = $1 AND (rider_id = $2 OR driver_id = $2) \
+                 ORDER BY opened_at DESC, id DESC LIMIT 1"
+            ),
+            vec![ride_id.into(), user_id.into()],
+        ))
+        .one(self.conn())
+        .await
+        .map_err(db_err)
+    }
+
+    async fn chat_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Option<ConversationRow>, AppError> {
+        ConversationRow::find_by_statement(stmt(
+            &format!(
+                "SELECT {CONVERSATION_COLUMNS} FROM ride_conversations \
+                 WHERE id = $1"
+            ),
+            vec![conversation_id.into()],
         ))
         .one(self.conn())
         .await

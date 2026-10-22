@@ -89,6 +89,14 @@ fn text(body: &str) -> NewMessage {
     }
 }
 
+async fn latest_for(
+    db: &Database,
+    ride_id: &str,
+    user: String,
+) -> Option<String> {
+    db.chat_latest_for_participant(ride_id, &user).await.unwrap().map(|c| c.id)
+}
+
 async fn row_count(db: &Database, conversation_id: &str) -> usize {
     db.chat_messages_after(conversation_id, 0, 10_000).await.unwrap().len()
 }
@@ -168,6 +176,17 @@ async fn a_new_driver_closes_the_old_conversation_as_reassigned() {
     let current =
         ride.db.chat_current_for_ride(&ride.ride_id).await.unwrap().unwrap();
     assert_eq!(current.id, opened.id);
+
+    // Each participant finds their own latest conversation: the old driver
+    // their closed one, the rider the new one, a stranger nothing.
+    let db = &ride.db;
+    let of = |user: &str| latest_for(db, &ride.ride_id, user.to_string());
+    assert_eq!(of(&ride.driver_id).await, Some(old.id.clone()));
+    assert_eq!(of(&ride.rider_id).await, Some(opened.id.clone()));
+    assert_eq!(of(&new_driver).await, Some(opened.id.clone()));
+    assert_eq!(of("stranger").await, None);
+    let by_id = db.chat_conversation(&old.id).await.unwrap().unwrap();
+    assert_eq!(by_id.close_reason(), Some(CloseReason::Reassigned));
 }
 
 #[tokio::test]
