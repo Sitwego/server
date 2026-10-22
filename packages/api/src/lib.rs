@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod middleware;
 pub mod migrations;
 pub mod notif;
+pub mod online_time;
 pub mod promotions;
 pub mod request;
 pub mod safety;

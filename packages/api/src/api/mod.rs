@@ -6,6 +6,7 @@ pub mod customer;
 pub mod docs;
 pub mod driver;
 pub mod nearby_drivers;
+pub mod online_time;
 pub mod payouts;
 pub mod preferences;
 pub mod profile;
@@ -374,6 +375,14 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/driver/wallet",
             get(wallet::get_wallet).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/online-session",
+            get(online_time::get_online_session).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/time-summary",
+            get(online_time::get_time_summary).layer(user_layer.clone()),
         )
         .route(
             "/driver/wallet/transactions",

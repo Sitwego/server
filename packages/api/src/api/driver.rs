@@ -11,6 +11,7 @@ use std::{str::FromStr, sync::Arc};
 use tracing::{error, info};
 use utils::{Result, gen_strings::ulid_string, round_kes_to_nearest_ten};
 
+use crate::online_time::{SessionEnd, track};
 use crate::{
     APIContext,
     api_responses::responces::Response,
@@ -73,6 +74,7 @@ pub async fn go_online(
         .add_driver(&driver_id, stats.score)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    track::went_online(&ctx, &driver_id).await;
 
     Ok(Response::OK(0))
 }
@@ -86,6 +88,7 @@ pub async fn go_offline(
         .remove_driver(&driver_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    track::went_offline(&ctx, &driver_id, SessionEnd::DriverOffline).await;
 
     Ok(Response::OK(0))
 }

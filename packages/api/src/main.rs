@@ -291,7 +291,12 @@ pub(crate) async fn update_subscriptions(
 
     // Pages and escalates open safety incidents. No-op unless safety
     // incidents are enabled.
-    api::jobs::safety_escalator::schedule(&scheduler, ctx).await?;
+    api::jobs::safety_escalator::schedule(&scheduler, ctx.clone()).await?;
+
+    // Ends sessions whose pings have stopped and repairs missed transitions.
+    // Always on: without it a driver whose phone died would accrue
+    // "available" time, and stay in the dispatch pool, indefinitely.
+    api::jobs::online_session_reaper::schedule(&scheduler, ctx).await?;
 
     scheduler.start().await?;
 

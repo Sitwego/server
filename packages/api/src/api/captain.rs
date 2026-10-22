@@ -254,6 +254,17 @@ pub async fn logout_driver(
 ) -> Result<StatusCode, AppError> {
     ctx.db.logout_driver(&driver_id).await?;
 
+    // A logged-out driver cannot answer offers, so they leave dispatch too.
+    if let Err(e) = ctx.driver_pool_manager.remove_driver(&driver_id).await {
+        error!("tag=logout_pool_remove_failed driver_id={driver_id}: {e:?}");
+    }
+    crate::online_time::track::went_offline(
+        &ctx,
+        &driver_id,
+        crate::online_time::SessionEnd::Logout,
+    )
+    .await;
+
     // Make logging out mean it. The token is valid for 90 days and carries no
     // server-side state, so before this a "logged out" driver's token kept
     // working for the rest of its life — which matters most on a handset that

@@ -8,6 +8,7 @@
 //! existing business logic — they never reimplement billing rules.
 
 pub mod email_templates;
+pub mod online_time;
 pub mod promotions;
 pub mod safety;
 
@@ -145,6 +146,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(promotions::routes())
         // --- safety incidents: queue, incident page, rota, settings ---
         .merge(safety::routes())
+        // --- driver online time ---
+        .merge(online_time::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,
@@ -274,6 +277,12 @@ async fn evict_from_dispatch(ctx: &Arc<APIContext>, driver_id: &str) {
              (they are still blocked at accept_ride): {e:?}"
         ),
     }
+    crate::online_time::track::went_offline(
+        ctx,
+        driver_id,
+        crate::online_time::SessionEnd::AdminEvicted,
+    )
+    .await;
 }
 
 /// Suspend a driver's billing (stops further accrual).

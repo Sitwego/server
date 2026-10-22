@@ -189,6 +189,13 @@ pub struct Config {
     /// at once. See `docs/driver-eligibility.md`.
     #[serde(default)]
     pub driver_eligibility_enforced: bool,
+    /// How long an AVAILABLE driver's pings may be missing before the
+    /// online-session reaper ends their session and takes them out of
+    /// dispatch. Comfortably longer than a tunnel or a dead zone, and short
+    /// enough that a phone that died does not keep earning "available" time.
+    /// A driver on a ride is never ended this way; their gap is flagged.
+    #[serde(default = "default_online_session_grace_secs")]
+    pub online_session_grace_secs: i64,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -235,6 +242,10 @@ fn default_referral_reward_value() -> f64 {
 
 fn default_reservation_ttl_minutes() -> i64 {
     30
+}
+
+fn default_online_session_grace_secs() -> i64 {
+    300
 }
 
 /// The SMS provider used to page the safety on-call rota.

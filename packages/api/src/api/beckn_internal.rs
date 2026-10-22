@@ -46,6 +46,7 @@ use crate::api::ride_request::{
 use crate::cache::keys::ride_path_key_id;
 use crate::cache::read_writer::ride_clean_up;
 use crate::dispatch::state_machine::DispatchEvent;
+use crate::online_time::{RideOutcome, track};
 use crate::queries::{drivers::DriverQueries, ride::RideQueries};
 use crate::schemas::ride_request::RideRequestStatus;
 use crate::types::{DriverId, RideId, VehicleCategory};
@@ -608,6 +609,15 @@ async fn beckn_cancel_ride_request(
                 &request_id,
             )
             .await?;
+            if RideRequestStatus::ON_TRIP.contains(&row.request_status) {
+                track::ride_ended(
+                    &ctx,
+                    &row.driver_id,
+                    &request_id,
+                    RideOutcome::Canceled,
+                )
+                .await;
+            }
 
             let event = RideCanceledEvent {
                 event_id: ulid_string(),

@@ -33,6 +33,7 @@ use utils::{
     meters_to_km, round_to_nearest_ten, seconds_to_minutes,
 };
 
+use crate::online_time::{Activity, RideOutcome, track};
 use crate::{
     APIContext,
     api::ride_request::{self, RequestDriver, RequestRideData, RiderDataInfo},
@@ -383,6 +384,13 @@ pub async fn create_ride(
             )
             .await
             .map_err(|err| AppError::InternalError(err.to_string()))?;
+        track::ride_progressed(
+            &ctx,
+            &client_id,
+            &ride_info.ride_id.0,
+            Activity::OnTrip,
+        )
+        .await;
 
         ctx.db
             .start_ride(
@@ -1615,6 +1623,19 @@ pub async fn cancel_ride(
         );
     }
 
+    // A driver who held the ride goes back into the pool (or offline, if
+    // they asked to during it). Before acceptance the row's driver is only
+    // the current offer candidate, whom dispatch releases itself.
+    if RideRequestStatus::ON_TRIP.contains(&ride_request.request_status) {
+        track::ride_ended(
+            &ctx,
+            &ride_request.driver_id,
+            &ride_id.0,
+            RideOutcome::Canceled,
+        )
+        .await;
+    }
+
     let ride_cancel_event = RideCanceledEvent {
         event_id: ulid_string(),
         correlation_id: Some(ulid_string()),
@@ -1885,6 +1906,13 @@ pub async fn accept_ride_request(
                     );
                     AppError::InternalError(err.to_string())
                 })?;
+            track::ride_progressed(
+                &ctx,
+                &driver_id,
+                &ride_id.0,
+                Activity::ToPickup,
+            )
+            .await;
 
             let promotion = discount_on_accepted_ride(
                 &ctx,
@@ -2338,6 +2366,22 @@ pub async fn driver_arrived_at_pickup_location(
                 ),
             ));
         }
+        if ride.driver_id != driver_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                AppError::Forbidden("Not this ride's driver".to_string()),
+            ));
+        }
+        // Server time, not `arrived_at`: the device clock decides nothing.
+        if RideRequestStatus::ON_TRIP.contains(&ride.request_status) {
+            track::ride_progressed(
+                &ctx,
+                &driver_id,
+                &ride.id,
+                Activity::WaitingAtPickup,
+            )
+            .await;
+        }
 
         let ride_arrived_event = DriverArrivedEvent {
             event_id: ulid_string(),
@@ -2539,14 +2583,15 @@ pub async fn end_ride(
         )
         .await?;
 
-        // Re-add driver to the dispatch pool so they can receive new ride requests.
-        // Without this, the driver remains absent from drivers:pool after confirm_driver
-        // removed them at ride acceptance, making acquisition fail despite geo-search finding them.
-        if let Err(e) =
-            ctx.driver_pool_manager.add_driver(&driver_id, 1.0).await
-        {
-            tracing::error!(driver_id = %driver_id, error = ?e, "Failed to re-add driver to pool after ride completion");
-        }
+        // Back into the dispatch pool (confirm_driver took them out at
+        // acceptance), unless they asked to go offline during the ride.
+        track::ride_ended(
+            &ctx,
+            &ride.driver_id,
+            &ride_id.0,
+            RideOutcome::Completed,
+        )
+        .await;
 
         location_points_for_rides.push(body.geo_point);
         ctx.r_tx
