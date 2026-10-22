@@ -1,8 +1,10 @@
 //! Ride chat storage against the real database: idempotent sends, gapless
 //! seq under concurrency, and the conversation lifecycle.
 //!
-//! Every test seeds its own ride, so tests run concurrently and only assert
-//! about their own conversation.
+//! Every test seeds its own ride and only asserts about its own
+//! conversation. The tests take turns (`SERIAL`): the concurrency tests need
+//! most of Postgres' connections for themselves, and the repair sweep touches
+//! every open conversation in the shared database.
 
 mod common;
 
@@ -15,7 +17,11 @@ use api::queries::ride_chat::{
 use common::{connect, seed_driver, seed_ride_request, seed_rider};
 use db_store::Database;
 use futures::future::join_all;
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+static SERIAL: Mutex<()> = Mutex::const_new(());
 
 struct Ride {
     db: Arc<Database>,
@@ -38,6 +44,23 @@ impl Ride {
             rider_id,
             driver_id,
         }
+    }
+
+    async fn set_status_and_driver(&self, status: &str, driver_id: &str) {
+        self.db
+            .conn()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE ride_requests SET request_status = \
+                 $2::ride_request_status, driver_id = $3 WHERE id = $1",
+                vec![
+                    self.ride_id.clone().into(),
+                    status.into(),
+                    driver_id.into(),
+                ],
+            ))
+            .await
+            .unwrap();
     }
 
     async fn open(&self) -> ConversationRow {
@@ -72,6 +95,7 @@ async fn row_count(db: &Database, conversation_id: &str) -> usize {
 
 #[tokio::test]
 async fn a_retried_open_for_the_same_driver_changes_nothing() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let first = ride.open().await;
     let again = ride
@@ -88,6 +112,7 @@ async fn a_retried_open_for_the_same_driver_changes_nothing() {
 
 #[tokio::test]
 async fn concurrent_opens_create_exactly_one_conversation() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let outcomes = join_all((0..10).map(|_| {
         ride.db.chat_open_for_assignment(
@@ -110,9 +135,14 @@ async fn concurrent_opens_create_exactly_one_conversation() {
 
 #[tokio::test]
 async fn a_new_driver_closes_the_old_conversation_as_reassigned() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let old = ride.open().await;
     let new_driver = seed_driver(&ride.db).await;
+    // As in production: the ride row changes hands before the hook runs.
+    // (Otherwise the repair sweep, if another test runs it now, would
+    // rightly close the new driver's conversation.)
+    ride.set_status_and_driver("Accepted", &new_driver).await;
 
     let outcome = ride
         .db
@@ -142,6 +172,7 @@ async fn a_new_driver_closes_the_old_conversation_as_reassigned() {
 
 #[tokio::test]
 async fn closing_is_idempotent_and_stops_writes() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
 
@@ -175,6 +206,7 @@ async fn closing_is_idempotent_and_stops_writes() {
 
 #[tokio::test]
 async fn a_resent_message_gets_its_original_ack_and_one_row() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     let msg = text("Niko gate");
@@ -207,6 +239,7 @@ async fn a_resent_message_gets_its_original_ack_and_one_row() {
 
 #[tokio::test]
 async fn concurrent_resends_store_once_and_all_ack_the_same_seq() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     let msg = text("same message, many retries");
@@ -238,6 +271,7 @@ async fn concurrent_resends_store_once_and_all_ack_the_same_seq() {
 
 #[tokio::test]
 async fn fifty_concurrent_sends_from_both_sides_are_numbered_without_gaps() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
 
@@ -265,6 +299,7 @@ async fn fifty_concurrent_sends_from_both_sides_are_numbered_without_gaps() {
 
 #[tokio::test]
 async fn duplicates_mixed_into_concurrent_sends_leave_no_gaps() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     let messages: Vec<NewMessage> =
@@ -295,6 +330,7 @@ async fn duplicates_mixed_into_concurrent_sends_leave_no_gaps() {
 
 #[tokio::test]
 async fn messages_after_returns_the_tail_in_order() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     for i in 0..5 {
@@ -316,6 +352,7 @@ async fn messages_after_returns_the_tail_in_order() {
 
 #[tokio::test]
 async fn a_quick_reply_is_stored_as_a_code() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     let msg = NewMessage {
@@ -339,6 +376,7 @@ async fn a_quick_reply_is_stored_as_a_code() {
 
 #[tokio::test]
 async fn read_marks_only_move_forward_and_stop_at_the_last_message() {
+    let _serial = SERIAL.lock().await;
     let ride = Ride::new().await;
     let conv = ride.open().await;
     for i in 0..3 {
@@ -382,4 +420,103 @@ async fn read_marks_only_move_forward_and_stop_at_the_last_message() {
         db.chat_mark_read(&conv.id, Role::Driver, 3).await.unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn conversations_closed_past_retention_are_deleted_with_their_messages() {
+    let _serial = SERIAL.lock().await;
+    let old = Ride::new().await;
+    let old_conv = old.open().await;
+    old.db
+        .chat_send(&old_conv.id, &old.rider_id, Role::Rider, &text("old"))
+        .await
+        .unwrap();
+    let recent = Ride::new().await;
+    let recent_conv = recent.open().await;
+    for ride in [&old, &recent] {
+        ride.db
+            .chat_close_for_ride(&ride.ride_id, CloseReason::RideEnded)
+            .await
+            .unwrap();
+    }
+    let still_open = Ride::new().await;
+    let open_conv = still_open.open().await;
+    // Backdate one closure past the 90-day window and one inside it.
+    for (id, days) in [(&old_conv.id, 91), (&recent_conv.id, 89)] {
+        old.db
+            .conn()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE ride_conversations \
+                 SET closed_at = NOW() - make_interval(days => $2) \
+                 WHERE id = $1",
+                vec![id.clone().into(), days.into()],
+            ))
+            .await
+            .unwrap();
+    }
+
+    let deleted = old.db.chat_delete_closed_before(90).await.unwrap();
+    assert!(deleted >= 1);
+
+    assert_eq!(
+        old.db.chat_current_for_ride(&old.ride_id).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        row_count(&old.db, &old_conv.id).await,
+        0,
+        "messages cascade"
+    );
+    assert!(
+        recent
+            .db
+            .chat_current_for_ride(&recent.ride_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let open = still_open
+        .db
+        .chat_current_for_ride(&still_open.ride_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.id, open_conv.id);
+}
+
+#[tokio::test]
+async fn the_repair_sweep_closes_only_conversations_left_behind() {
+    let _serial = SERIAL.lock().await;
+    let ended = Ride::new().await;
+    let ended_conv = ended.open().await;
+    ended.set_status_and_driver("Completed", &ended.driver_id).await;
+
+    let moved = Ride::new().await;
+    let moved_conv = moved.open().await;
+    let other = seed_driver(&moved.db).await;
+    moved.set_status_and_driver("Accepted", &other).await;
+
+    let healthy = Ride::new().await;
+    let healthy_conv = healthy.open().await;
+    healthy.set_status_and_driver("Inprogress", &healthy.driver_id).await;
+
+    let repaired = ended.db.chat_close_orphaned().await.unwrap();
+    let reason_of = |id: &str| {
+        repaired
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(ConversationRow::close_reason)
+    };
+    assert_eq!(reason_of(&ended_conv.id), Some(CloseReason::RideEnded));
+    assert_eq!(reason_of(&moved_conv.id), Some(CloseReason::Reassigned));
+    assert_eq!(reason_of(&healthy_conv.id), None);
+
+    let healthy_now = healthy
+        .db
+        .chat_current_for_ride(&healthy.ride_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(healthy_now.is_open());
 }

@@ -31,6 +31,7 @@ use utils::gen_strings::ulid_string;
 use uuid::Uuid;
 
 use crate::chat::frames::{Ack, ChatMessage, CloseReason, Kind, Role};
+use crate::schemas::ride_request::RideRequestStatus;
 
 /// How many times a transaction that lost a unique-constraint race is retried.
 /// The second attempt always sees the winner's committed row, so more than
@@ -213,6 +214,21 @@ pub trait RideChatQueries {
         role: Role,
         up_to_seq: u32,
     ) -> impl Future<Output = Result<Option<u32>, AppError>> + Send;
+
+    /// Deletes conversations closed more than `days` ago; their messages go
+    /// with them (ON DELETE CASCADE). Returns how many conversations.
+    fn chat_delete_closed_before(
+        &self,
+        days: i64,
+    ) -> impl Future<Output = Result<u64, AppError>> + Send;
+
+    /// Repair: closes every open conversation that a missed lifecycle hook
+    /// left behind. Rides no longer on a trip close as `ride_ended`; rides now
+    /// held by a different driver close as `reassigned`. Returns the
+    /// conversations it closed, for the caller to publish `closed` on.
+    fn chat_close_orphaned(
+        &self,
+    ) -> impl Future<Output = Result<Vec<ConversationRow>, AppError>> + Send;
 }
 
 impl RideChatQueries for Database {
@@ -360,6 +376,57 @@ impl RideChatQueries for Database {
         .await
         .map_err(db_err)?;
         Ok(row.map(|r| to_seq(r.read_seq)))
+    }
+
+    async fn chat_delete_closed_before(
+        &self,
+        days: i64,
+    ) -> Result<u64, AppError> {
+        let result = self
+            .conn()
+            .execute(stmt(
+                "DELETE FROM ride_conversations \
+                 WHERE closed_at < NOW() - make_interval(days => $1::int)",
+                vec![days.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
+    async fn chat_close_orphaned(
+        &self,
+    ) -> Result<Vec<ConversationRow>, AppError> {
+        // Built from the enum so the list cannot drift from the code that
+        // decides what "on a trip" means.
+        let on_trip = RideRequestStatus::ON_TRIP
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let returning = CONVERSATION_COLUMNS
+            .split(", ")
+            .map(|c| format!("c.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ConversationRow::find_by_statement(stmt(
+            &format!(
+                "UPDATE ride_conversations c \
+                 SET closed_at = NOW(), \
+                     close_reason = CASE \
+                         WHEN r.request_status::text IN ({on_trip}) \
+                         THEN 'reassigned' ELSE 'ride_ended' END \
+                 FROM ride_requests r \
+                 WHERE r.id = c.ride_id AND c.closed_at IS NULL \
+                   AND (r.request_status::text NOT IN ({on_trip}) \
+                        OR r.driver_id <> c.driver_id) \
+                 RETURNING {returning}"
+            ),
+            vec![],
+        ))
+        .all(self.conn())
+        .await
+        .map_err(db_err)
     }
 }
 

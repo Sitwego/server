@@ -196,6 +196,11 @@ pub struct Config {
     /// A driver on a ride is never ended this way; their gap is flagged.
     #[serde(default = "default_online_session_grace_secs")]
     pub online_session_grace_secs: i64,
+    /// Chat content is personal data (Kenya Data Protection Act): a ride's
+    /// conversation is deleted this many days after it closed. See
+    /// docs/ride-chat/RUNBOOK.md.
+    #[serde(default = "default_chat_retention_days")]
+    pub chat_retention_days: i64,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -246,6 +251,10 @@ fn default_reservation_ttl_minutes() -> i64 {
 
 fn default_online_session_grace_secs() -> i64 {
     300
+}
+
+fn default_chat_retention_days() -> i64 {
+    90
 }
 
 /// The SMS provider used to page the safety on-call rota.

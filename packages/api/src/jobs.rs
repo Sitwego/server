@@ -1,3 +1,4 @@
+pub mod chat_retention;
 pub mod online_session_reaper;
 pub mod payout_reconciler;
 pub mod promotion_reaper;
