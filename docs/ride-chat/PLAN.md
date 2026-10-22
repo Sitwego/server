@@ -206,6 +206,7 @@ The client outcome table becomes:
 9. **Expo prebuild.** No app-owned native code is added. The library autolinks, so there is no config plugin to write.
 10. **SIGTERM.** Adding SIGTERM handling also gives the axum server a graceful shutdown, where today SIGTERM kills it outright. This is deliberate and documented.
 11. **Token expiry.** There is no token refresh, so expiry runs the existing session-expired flow (§3).
+12. **Presence uses a sorted set, not a plain set.** With a plain set and a key-level `EXPIRE`, a session on a replica that died never runs `SREM`, and stays "online" for as long as any other session keeps refreshing the key. That would silence push to someone who is really offline and use up the 3-session cap. Scoring members by last-seen time lets each one expire on its own after 60s. Overlapping reconnects still work as the spec intends.
 
 ---
 
@@ -235,7 +236,7 @@ All backend code goes in `packages/api/src/chat/`.
    - one reader per process with plain `XREAD BLOCK 5000` on a **dedicated** fred client, starting at `$` and resuming from the last id with backoff;
    - a `DashMap<conv, broadcast::Sender<Arc<HubEvent>>>` (capacity 128) with a 60s sweep.
    - Test: two hub instances on one Redis (the cross-replica case).
-7. `presence.rs`: `SADD`/`EXPIRE 60`/`SREM` on `chat:online:{cid}:{role}`. Provides the count for the 3-session cap and `is_online` for push.
+7. `presence.rs`: a **sorted set** `chat:online:{cid}:{role}` of session ids scored by last-seen time (`ZADD` on join and ping, `ZREM` on leave, members older than 60s pruned). It deviates from the spec's plain set + `EXPIRE 60` (see §5). Provides the count for the 3-session cap and `is_online` for push.
 8. `limits.rs`: body normalization (trim, strip control characters except `\n`, reject empty, more than 500 chars → `TOO_LONG`), a token bucket of 10 per 10s, and typing throttled to one per 2s. Unit tests.
 9. `session.rs`, transport-free: it takes `Stream<Result<ClientFrame,E>>` and an `mpsc::Sender<SessionOut>` (`Frame(ServerFrame)` or `Close(code)`).
    - Join and authorization, including the read-only window and `REASSIGNED`.
