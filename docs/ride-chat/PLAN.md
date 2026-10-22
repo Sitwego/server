@@ -242,21 +242,23 @@ All backend code goes in `packages/api/src/chat/`.
    - Subscribe, then load the backlog, deduping by `hw`.
    - The loop handles Send, Typing, Read and Ping, resyncs on lag, and enforces the JWT `exp` timer and the shutdown token.
    - Unit tests use an in-memory repo, hub and presence.
-10. `ws.rs` (this step enables the axum `ws` feature):
-    - the upgrade handler **not** behind `auth_middleware`. It always upgrades, then authenticates with `Claims::decode_token` + the revocation check, closing **4401** on failure;
-    - message-size limits;
-    - JSON text-frame decode/encode adapters around `session`. A binary or undecodable frame gets close 4400;
-    - the server ping every 20s with a 10s pong deadline;
-    - the close-code mapping (§3).
-
-    `http.rs` adds `ListMessages` as a REST route behind `auth_middleware`. Both routes are registered in `api/mod.rs`, with no request timeout on the upgrade route.
-    Integration tests use a real socket (`tokio-tungstenite` client).
-11. `main.rs`:
-    - `shutdown_signal` gains SIGTERM;
-    - the chat drain runs before axum shutdown (close 1012);
-    - TCP keepalive on the listener;
-    - the kill switch `RIDE_CHAT_ENABLED` (close 1013 right after the upgrade).
-    - Test: graceful shutdown, where every session receives `Closed{RECONNECT}`.
+10. **New workspace crate `packages/ws_server`** (user request, 2026-10-22). It holds the generic, chat-agnostic WebSocket plumbing, so other features can reuse it. It depends on axum with the `ws` feature (enabled here), tokio, tokio-util, serde and serde_json. It knows nothing about chat, rides or auth.
+    - `Codec`: JSON text frames to and from any `Serialize`/`DeserializeOwned` pair. Binary or undecodable frames become a protocol error.
+    - `serve(socket, limits, handler)`: turns an upgraded axum `WebSocket` into a `Stream<Item = Result<In, FrameError>>` plus an `mpsc::Sender<Outgoing<Out>>`, where `Outgoing` is `Frame(Out)` or `Close(code, reason)`. This is exactly the shape the transport-free chat session consumes.
+    - Heartbeat: a server ping every 20s, closing if no pong arrives within 10s (configurable).
+    - Message and frame size limits.
+    - `CloseCode`: the standard codes plus application codes `4000–4999`.
+    - `Drain`: a registry of live sockets built on a `CancellationToken` and a live count. `drain(code, timeout)` cancels every socket and waits, bounded, for the count to reach 0.
+    - Unit and integration tests use a real `tokio-tungstenite` client, covering ordering, oversize frames, binary frames, a missed pong, and drain.
+11. **Chat wiring in `api`**:
+    - `chat/ws.rs`: the upgrade handler is **not** behind `auth_middleware`. It always upgrades, then authenticates with `Claims::decode_token` plus the revocation check and closes **4401** on failure. It hands the socket to `ws_server::serve` with the chat session as handler and applies the chat close-code mapping (§3).
+    - `chat/http.rs`: `ListMessages` as a REST route behind `auth_middleware`. Both routes are registered in `api/mod.rs`, with no request timeout on the upgrade route.
+    - `main.rs`:
+      - `shutdown_signal` gains SIGTERM;
+      - `Drain::drain(1012, 10s)` runs before axum shutdown, and each session sends `Closed{RECONNECT}` first;
+      - TCP keepalive on the listener;
+      - the kill switch `RIDE_CHAT_ENABLED` (close 1013 right after the upgrade).
+    - Tests: auth close codes, and graceful shutdown where every session receives `Closed{RECONNECT}`.
 
 ### Phase 4 — Lifecycle integration
 12. `accept_ride_request`: open a conversation. If a different driver's conversation is open, close it as `REASSIGNED` and publish `Closed`. The retry branch is a no-op.
@@ -347,7 +349,7 @@ All backend code goes in `packages/api/src/chat/`.
 - [ ] P0 PLAN.md approved
 - [ ] P1 JSON frames + PROTOCOL.md + golden fixtures · quick-reply codes
 - [ ] P2 migration · repo + idempotency/gapless tests · retention + repair job
-- [ ] P3 hub · presence · limits · session · ws + REST routes · shutdown drain + kill switch
+- [ ] P3 hub · presence · limits · session · `packages/ws_server` crate · chat ws + REST + shutdown drain + kill switch
 - [ ] P4 accept/reassign hook · end/cancel hooks
 - [ ] P5 push fallback
 - [ ] P6 install network-client (+ Kotlin bump if needed) · transport.ts (×2) + dev check
