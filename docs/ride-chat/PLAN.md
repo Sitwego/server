@@ -249,7 +249,7 @@ All backend code goes in `packages/api/src/chat/`.
     - Heartbeat: a server ping every 20s, closing if no pong arrives within 10s (configurable).
     - Message and frame size limits.
     - `CloseCode`: the standard codes plus application codes `4000–4999`.
-    - `Drain`: a registry of live sockets built on a `CancellationToken` and a live count. `drain(code, timeout)` cancels every socket and waits, bounded, for the count to reach 0.
+    - `Drain`: a registry of live sockets built on a `CancellationToken` and a live count. `drain(timeout)` fires every socket's signal and waits, bounded, for the count to reach 0. Each handler picks its own close code (chat sends `closed{reconnect}` + 1012). Once draining, new sockets are refused.
     - Unit and integration tests use a real `tokio-tungstenite` client, covering ordering, oversize frames, binary frames, a missed pong, and drain.
 11. **Chat wiring in `api`**:
     - `chat/ws.rs`: the upgrade handler is **not** behind `auth_middleware`. It always upgrades, then authenticates with `Claims::decode_token` plus the revocation check and closes **4401** on failure. It hands the socket to `ws_server::serve` with the chat session as handler and applies the chat close-code mapping (§3).

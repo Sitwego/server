@@ -101,7 +101,7 @@ jobs:
       # exists: budget and redemption caps are where a race costs real money,
       # and they must be guarded on every change, not spot-checked by hand.
       - name: Test
-        run: cargo test -p api
+        run: cargo test -p api -p ws_server
 
   docker:
     name: Build & Push Docker Image

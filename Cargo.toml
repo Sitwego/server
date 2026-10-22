@@ -14,6 +14,7 @@ members = [
   "packages/sms_api",
   "packages/twilio",
   "packages/utils",
+  "packages/ws_server",
 ]
 package.edition = "2024"
 package.license = "AGPL-3.0-or-later"
