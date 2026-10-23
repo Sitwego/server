@@ -347,17 +347,17 @@ All backend code goes in `packages/api/src/chat/`.
 ## 7. Checklist
 
 - [x] P0 Q1–Q5 answered (2026-10-22)
-- [ ] P0 PLAN.md approved
-- [ ] P1 JSON frames + PROTOCOL.md + golden fixtures · quick-reply codes
-- [ ] P2 migration · repo + idempotency/gapless tests · retention + repair job
-- [ ] P3 hub · presence · limits · session · `packages/ws_server` crate · chat ws + REST + shutdown drain + kill switch
-- [ ] P4 accept/reassign hook · end/cancel hooks
-- [ ] P5 push fallback
+- [x] P0 PLAN.md approved (2026-10-22)
+- [x] P1 JSON frames + PROTOCOL.md + golden fixtures · quick-reply codes
+- [x] P2 migration · repo + idempotency/gapless tests · retention + repair job
+- [x] P3 hub · presence · limits · session · `packages/ws_server` crate · chat ws + REST + shutdown drain + kill switch
+- [x] P4 accept/reassign hook · end/cancel hooks
+- [x] P5 push fallback
 - [ ] P6 install network-client (+ Kotlin bump if needed) · transport.ts (×2) + dev check
 - [ ] P7 TS client + unit tests (×2)
-- [ ] P8 captain UI · customer UI · version gating · push-tap routing
-- [ ] P9 Pingora upgrade verification · compose grace/ulimits · RUNBOOK
-- [ ] P10 integration tests in CI · k6 load · manual matrix (user)
+- [ ] P8 captain UI · customer UI · version gating (server side done) · push-tap routing
+- [ ] P9 Pingora upgrade verification · compose grace/ulimits · RUNBOOK (written)
+- [ ] P10 integration tests in CI (done, Redis added) · k6 load · manual matrix (user)
 - [ ] P11 metrics/alerts · flags · rollout
 
 ---
