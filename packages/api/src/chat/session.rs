@@ -244,9 +244,10 @@ async fn authorise<B: ChatBackend>(
         // (the driver just accepted), so the client should retry.
         Ok(None) => match backend.current_for_ride(&join.ride_id).await {
             Ok(Some(_)) => Err(CloseCode::Forbidden),
-            Ok(None) | Err(_) => Err(CloseCode::TryAgainLater),
+            Ok(None) => Err(CloseCode::TryAgainLater),
+            Err(err) => Err(backend_error("join lookup", &join.ride_id, &err)),
         },
-        Err(_) => Err(CloseCode::TryAgainLater),
+        Err(err) => Err(backend_error("join lookup", &join.ride_id, &err)),
     }
 }
 
@@ -361,7 +362,17 @@ impl<B: ChatBackend> Active<'_, B> {
                         );
                         self.resync().await
                     }
-                    Err(RecvError::Closed) => return close(self.out, CloseCode::TryAgainLater).await,
+                    // Cannot happen while this receiver lives (the sweep only drops
+                    // channels with none), but if it does, reconnecting fixes it.
+                    Err(RecvError::Closed) => {
+                        warn!(
+                            tag = "chat_backend_error",
+                            what = "hub channel closed",
+                            about = %self.conv.id,
+                            "Chat backend failed; closing with 1013"
+                        );
+                        return close(self.out, CloseCode::TryAgainLater).await;
+                    }
                 },
             };
             if let Err(ended) = step {
@@ -406,8 +417,10 @@ impl<B: ChatBackend> Active<'_, B> {
                         Ok(())
                     }
                     Ok(None) => Ok(()),
-                    Err(_) => {
-                        Err(close(self.out, CloseCode::TryAgainLater).await)
+                    Err(err) => {
+                        let code =
+                            backend_error("read receipt", &self.conv.id, &err);
+                        Err(close(self.out, code).await)
                     }
                 }
             }
@@ -486,7 +499,10 @@ impl<B: ChatBackend> Active<'_, B> {
                 // tell the client why.
                 self.resync().await
             }
-            Err(_) => Err(close(self.out, CloseCode::TryAgainLater).await),
+            Err(err) => {
+                let code = backend_error("send", &self.conv.id, &err);
+                Err(close(self.out, code).await)
+            }
         }
     }
 
@@ -558,7 +574,10 @@ impl<B: ChatBackend> Active<'_, B> {
                 Err(closed(self.out, reason_for(self.role, reason)).await)
             }
             Ok(_) => Ok(()),
-            Err(_) => Err(close(self.out, CloseCode::TryAgainLater).await),
+            Err(err) => {
+                let code = backend_error("resync", &self.conv.id, &err);
+                Err(close(self.out, code).await)
+            }
         }
     }
 
@@ -591,7 +610,9 @@ async fn load_after<B: ChatBackend>(
         let page = backend
             .messages_after(conversation_id, after, PAGE)
             .await
-            .map_err(|err| warn!(tag = "chat_session", error = %err, "Message read failed"))?;
+            .map_err(|err| {
+            backend_error("message read", conversation_id, &err);
+        })?;
         let full = page.len() == PAGE as usize;
         if let Some(last) = page.last() {
             after = last.seq;
@@ -601,6 +622,24 @@ async fn load_after<B: ChatBackend>(
             return Ok(all);
         }
     }
+}
+
+/// Logs a backend failure that ends a session, and returns the close code it
+/// ends with: 1013, so the client reconnects with backoff (and resends what
+/// its outbox still holds). `about` is a ride or conversation id, never a body.
+fn backend_error(
+    what: &'static str,
+    about: &str,
+    err: &redis_store::r_types::AppError,
+) -> CloseCode {
+    warn!(
+        tag = "chat_backend_error",
+        what,
+        about,
+        error = %err,
+        "Chat backend failed; closing with 1013"
+    );
+    CloseCode::TryAgainLater
 }
 
 /// `reassigned` is terminal only for the driver who lost the ride. The rider
