@@ -517,7 +517,18 @@ impl<B: ChatBackend> Active<'_, B> {
             Ok(())
         } else if message.seq == self.hw + 1 {
             self.hw = message.seq;
-            self.emit(ServerFrame::Message(message.clone())).await
+            self.emit(ServerFrame::Message(message.clone())).await?;
+            // Commit (the server clock's created_at) to handing the frame to
+            // this socket: what the delivery-latency alert watches.
+            info!(
+                tag = "chat_delivery",
+                conversation_id = %self.conv.id,
+                seq = message.seq,
+                to = ?self.role,
+                latency_ms = Utc::now().timestamp_millis() - message.created_at,
+                "Chat message delivered"
+            );
+            Ok(())
         } else {
             // Events can arrive out of seq order (two senders publish in a
             // different order than they committed); fill the gap from the

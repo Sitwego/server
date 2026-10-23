@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::frames::ChatMessage;
 use crate::APIContext;
 use crate::queries::ride_chat::RideChatQueries;
+use db_store::Database;
 
 const DEFAULT_LIMIT: u32 = 100;
 const MAX_LIMIT: u32 = 500;
@@ -39,8 +40,17 @@ pub async fn list_messages(
     Path(ride_id): Path<String>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<ListMessagesResponse>, AppError> {
-    let Some(conv) =
-        ctx.db.chat_latest_for_participant(&ride_id, &user_id).await?
+    history(&ctx.db, &ride_id, &user_id, &query).await.map(Json)
+}
+
+/// The route's logic, on the database alone.
+pub async fn history(
+    db: &Database,
+    ride_id: &str,
+    user_id: &str,
+    query: &ListMessagesQuery,
+) -> Result<ListMessagesResponse, AppError> {
+    let Some(conv) = db.chat_latest_for_participant(ride_id, user_id).await?
     else {
         // Someone else's ride, or one with no chat: indistinguishable from
         // outside, on purpose.
@@ -48,9 +58,9 @@ pub async fn list_messages(
     };
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let messages =
-        ctx.db.chat_messages_after(&conv.id, query.after_seq, limit).await?;
-    Ok(Json(ListMessagesResponse {
+        db.chat_messages_after(&conv.id, query.after_seq, limit).await?;
+    Ok(ListMessagesResponse {
         conversation_id: conv.id,
         messages,
-    }))
+    })
 }

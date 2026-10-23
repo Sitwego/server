@@ -72,6 +72,7 @@ Chat emits structured `tracing` events: the repo's `tag=` convention, no metrics
 |---|---|---|
 | `chat_session_open` / `chat_session_close` | info | A session started or ended. `ended` gives the reason or close code. |
 | `chat_send` | info | A message was stored (`seq`). |
+| `chat_delivery` | info | A live message was written to a recipient's socket. `latency_ms` is the time from commit (the server's `created_at`) to the socket. |
 | `chat_lagged_resync` | info | A session fell behind the hub and re-read from Postgres (`skipped`). |
 | `chat_push_fallback` | info | The recipient was offline, so a push was sent. |
 | `chat_session_cap` | warn | A 4th concurrent session was refused. |
@@ -88,7 +89,7 @@ Chat emits structured `tracing` events: the repo's `tag=` convention, no metrics
 | Hub reader errors | any `tag=chat_hub_reader_error`: page |
 | Session drops | `chat_session_close` with `ended=ClientGone` or `Closed(TryAgainLater)` more than 3× the 1-hour baseline |
 | Missed hooks | `chat_repair` above 0 per day: ticket |
-| Delivery latency | `chat_delivery` p95 above 2s *(this event is added with the load test, Phase 10)* |
+| Delivery latency | p95 of `latency_ms` on `tag=chat_delivery` above 2s |
 
 ## Kill switch
 

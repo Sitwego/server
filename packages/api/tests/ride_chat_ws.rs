@@ -442,3 +442,391 @@ async fn an_offline_recipient_is_pushed_and_an_online_one_is_not() {
     assert_eq!(pushes(&gorush, 1).await.len(), 1);
     w.finish().await;
 }
+
+// --- limits over a real socket --------------------------------------------
+
+fn text_send(body: &str) -> Value {
+    json!({"t": "send", "client_msg_id": Uuid::new_v4(), "kind": "text", "body": body})
+}
+
+/// Sends and returns the server's reply to it (an ack or an error), skipping
+/// the echo of an earlier message.
+async fn reply_to(socket: &mut Socket, send_frame: Value) -> Value {
+    let id = send_frame["client_msg_id"].clone();
+    send(socket, send_frame).await;
+    loop {
+        let f = frame(socket).await;
+        if f["client_msg_id"] == id && f["t"] != "message" {
+            return f;
+        }
+    }
+}
+
+#[tokio::test]
+async fn bad_sends_are_refused_per_message_and_the_socket_stays_open() {
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+
+    let too_long = reply_to(&mut rider, text_send(&"a".repeat(501))).await;
+    assert_eq!(
+        (too_long["t"].as_str(), too_long["code"].as_str()),
+        (Some("error"), Some("too_long"))
+    );
+
+    let empty = reply_to(&mut rider, text_send(" \n\u{7} ")).await;
+    assert_eq!(empty["code"], "invalid");
+
+    let drivers_code = json!({"t": "send", "client_msg_id": Uuid::new_v4(), "kind": "quick_reply", "quick_reply_code": "DRIVER_ARRIVED"});
+    assert_eq!(
+        reply_to(&mut rider, drivers_code).await["code"],
+        "invalid_quick_reply"
+    );
+
+    // Nothing was stored for any of them: the next good message is seq 1.
+    let ok = reply_to(&mut rider, text_send("ok")).await;
+    assert_eq!(
+        (ok["t"].as_str(), ok["seq"].as_u64()),
+        (Some("ack"), Some(1))
+    );
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn the_eleventh_send_in_ten_seconds_is_rate_limited() {
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+    for n in 1..=10 {
+        let ack = reply_to(&mut rider, text_send(&format!("m{n}"))).await;
+        assert_eq!(ack["t"], "ack", "send {n}: {ack}");
+    }
+    let limited = reply_to(&mut rider, text_send("one too many")).await;
+    assert_eq!(limited["code"], "rate_limited");
+    assert!(limited["retry_after_ms"].as_u64().unwrap() > 0, "{limited}");
+
+    // The budget is per sender: the driver is unaffected.
+    let mut driver = joined(&w, &w.b, &w.driver_id).await;
+    let ack = reply_to(&mut driver, text_send("still fine")).await;
+    assert_eq!(ack["t"], "ack");
+    w.finish().await;
+}
+
+// --- typing, receipts and sessions across replicas -------------------------
+
+#[tokio::test]
+async fn typing_and_read_receipts_cross_replicas_and_only_reach_the_peer() {
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+    let mut driver = joined(&w, &w.b, &w.driver_id).await;
+
+    reply_to(&mut driver, text_send("I'm here")).await; // ack
+    assert_eq!(frame(&mut driver).await["seq"], 1); // own echo
+    assert_eq!(frame(&mut rider).await["seq"], 1);
+
+    send(&mut rider, json!({"t": "typing"})).await;
+    assert_eq!(
+        frame(&mut driver).await,
+        json!({"t": "peer_typing", "role": "rider"})
+    );
+
+    send(&mut rider, json!({"t": "read", "up_to_seq": 1})).await;
+    assert_eq!(
+        frame(&mut driver).await,
+        json!({"t": "peer_read", "role": "rider", "up_to_seq": 1})
+    );
+
+    // The rider hears neither their own typing nor their own receipt: the
+    // next thing on their socket is the pong.
+    send(&mut rider, json!({"t": "ping", "nonce": 5})).await;
+    assert_eq!(frame(&mut rider).await, json!({"t": "pong", "nonce": 5}));
+
+    // And the receipt is stored: a fresh join reports it.
+    let mut again = joined(&w, &w.a, &w.driver_id).await;
+    send(&mut again, json!({"t": "ping", "nonce": 6})).await;
+    let _ = frame(&mut again).await;
+    let current =
+        w.db.chat_current_for_ride(&w.ride_id).await.unwrap().unwrap();
+    assert_eq!(current.rider_read_seq, 1);
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn a_fourth_concurrent_session_is_told_to_retry_until_one_leaves() {
+    let w = World::new().await;
+    let mut open_ones = Vec::new();
+    for _ in 0..3 {
+        open_ones.push(joined(&w, &w.a, &w.rider_id).await);
+    }
+    let mut fourth = open(&w.b, &w.ride_id, Some(&token(&w.rider_id))).await;
+    send(&mut fourth, json!({"t": "join", "ride_id": w.ride_id})).await;
+    assert_eq!(close_code(&mut fourth).await, Some(1013));
+
+    let mut first = open_ones.remove(0);
+    first.close(None).await.unwrap();
+    // Leaving presence happens as the server notices the close.
+    let mut admitted = false;
+    for _ in 0..20 {
+        let mut s = open(&w.b, &w.ride_id, Some(&token(&w.rider_id))).await;
+        send(&mut s, json!({"t": "join", "ride_id": w.ride_id})).await;
+        let f = tokio::time::timeout(Duration::from_secs(3), s.next())
+            .await
+            .unwrap();
+        if let Some(Ok(Message::Text(t))) = f {
+            assert!(t.as_str().contains("joined"));
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(admitted, "a slot frees up once a session leaves");
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn the_same_message_from_two_devices_at_once_is_stored_and_delivered_once()
+ {
+    let w = World::new().await;
+    let mut phone = joined(&w, &w.a, &w.rider_id).await;
+    let mut tablet = joined(&w, &w.b, &w.rider_id).await;
+    let mut driver = joined(&w, &w.b, &w.driver_id).await;
+
+    let same = text_send("from both");
+    let (on_phone, on_tablet) = tokio::join!(
+        reply_to(&mut phone, same.clone()),
+        reply_to(&mut tablet, same)
+    );
+    assert_eq!(on_phone, on_tablet, "identical acks");
+    assert_eq!(on_phone["seq"], 1);
+
+    assert_eq!(frame(&mut driver).await["seq"], 1);
+    send(&mut driver, json!({"t": "ping", "nonce": 1})).await;
+    assert_eq!(
+        frame(&mut driver).await,
+        json!({"t": "pong", "nonce": 1}),
+        "no second copy"
+    );
+    let stored =
+        w.db.chat_messages_after(&w.conversation_id, 0, 10).await.unwrap();
+    assert_eq!(stored.len(), 1);
+    w.finish().await;
+}
+
+// --- the lifecycle, seen from live sockets ---------------------------------
+
+fn lifecycle(w: &World) -> api::chat::lifecycle::Chat<'_> {
+    api::chat::lifecycle::Chat {
+        db: &w.db,
+        redis: &w.redis,
+        stream: &w.stream,
+    }
+}
+
+#[tokio::test]
+async fn a_reassignment_ends_the_old_driver_and_moves_the_rider_to_the_new_one()
+{
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+    let mut old_driver = joined(&w, &w.b, &w.driver_id).await;
+    reply_to(&mut old_driver, text_send("old driver's message")).await;
+    frame(&mut old_driver).await; // echo
+    frame(&mut rider).await;
+
+    let new_driver = seed_driver(&w.db).await;
+    w.db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE ride_requests SET driver_id = $2 WHERE id = $1",
+            vec![w.ride_id.clone().into(), new_driver.clone().into()],
+        ))
+        .await
+        .unwrap();
+    lifecycle(&w).ride_accepted(&w.ride_id, &new_driver, &w.rider_id).await;
+
+    assert_eq!(
+        frame(&mut old_driver).await,
+        json!({"t": "closed", "reason": "reassigned"})
+    );
+    assert_eq!(close_code(&mut old_driver).await, Some(1000));
+    assert_eq!(
+        frame(&mut rider).await,
+        json!({"t": "closed", "reason": "reconnect"})
+    );
+
+    // The old driver cannot get back in.
+    let mut retry = open(&w.a, &w.ride_id, Some(&token(&w.driver_id))).await;
+    send(&mut retry, json!({"t": "join", "ride_id": w.ride_id, "conversation_id": w.conversation_id, "last_seq": 1})).await;
+    assert_eq!(
+        frame(&mut retry).await,
+        json!({"t": "closed", "reason": "reassigned"})
+    );
+
+    // The rider's rejoin, still holding the old conversation, lands in the
+    // new one from scratch and never sees the old driver's message.
+    let mut back = open(&w.a, &w.ride_id, Some(&token(&w.rider_id))).await;
+    send(&mut back, json!({"t": "join", "ride_id": w.ride_id, "conversation_id": w.conversation_id, "last_seq": 1})).await;
+    let joined_new = frame(&mut back).await;
+    assert_eq!(joined_new["t"], "joined");
+    assert_ne!(joined_new["conversation_id"], w.conversation_id.as_str());
+    assert_eq!(joined_new["backlog"], json!([]));
+
+    // And the new driver can talk to them.
+    let mut new = open(&w.b, &w.ride_id, Some(&token(&new_driver))).await;
+    send(&mut new, json!({"t": "join", "ride_id": w.ride_id})).await;
+    assert_eq!(
+        frame(&mut new).await["conversation_id"],
+        joined_new["conversation_id"]
+    );
+    reply_to(&mut new, text_send("new driver here")).await;
+    assert_eq!(frame(&mut back).await["body"], "new driver here");
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn after_the_ride_ends_the_chat_is_read_only() {
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+    reply_to(&mut rider, text_send("thanks!")).await;
+    frame(&mut rider).await; // echo
+
+    lifecycle(&w).ride_ended(&w.ride_id).await;
+    assert_eq!(
+        frame(&mut rider).await,
+        json!({"t": "closed", "reason": "ride_ended"})
+    );
+    assert_eq!(close_code(&mut rider).await, Some(1000));
+
+    // Within the read-only window: history, not writable, then the end.
+    let mut later = open(&w.b, &w.ride_id, Some(&token(&w.driver_id))).await;
+    send(&mut later, json!({"t": "join", "ride_id": w.ride_id})).await;
+    let j = frame(&mut later).await;
+    assert_eq!(
+        (j["t"].as_str(), j["writable"].as_bool()),
+        (Some("joined"), Some(false))
+    );
+    assert_eq!(j["backlog"][0]["body"], "thanks!");
+    assert_eq!(
+        frame(&mut later).await,
+        json!({"t": "closed", "reason": "ride_ended"})
+    );
+
+    // A write that races the end is refused by the database, whatever the
+    // socket thinks.
+    let refused =
+        w.db.chat_send(
+            &w.conversation_id,
+            &w.rider_id,
+            api::chat::frames::Role::Rider,
+            &api::queries::ride_chat::NewMessage {
+                client_msg_id: Uuid::new_v4(),
+                kind: api::chat::frames::Kind::Text,
+                body: "late".into(),
+                quick_reply_code: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused, api::queries::ride_chat::SendOutcome::Closed);
+    w.finish().await;
+}
+
+// --- auth --------------------------------------------------------------
+
+#[tokio::test]
+async fn a_revoked_token_is_closed_with_4401() {
+    let w = World::new().await;
+    // A token issued a minute ago, then every session revoked now.
+    let iat = chrono::Utc::now().timestamp() as usize - 60;
+    let old = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &Claims {
+            sub: w.rider_id.clone(),
+            exp: iat + 3600,
+            iat,
+        },
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap();
+    api::queries::session_revocation::revoke_sessions(
+        &w.db,
+        &w.redis,
+        &w.rider_id,
+    )
+    .await
+    .unwrap();
+    let mut s = open(&w.a, &w.ride_id, Some(&old)).await;
+    assert_eq!(close_code(&mut s).await, Some(4401));
+
+    // A token from after the revocation still works. Minted in the next
+    // whole second: `revocation::valid_from_from_db` rounds the epoch
+    // (`::BIGINT`) instead of truncating it, so a token from later in the same
+    // second can read as revoked. That is a pre-existing bug, reported
+    // separately, not something chat should paper over.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let mut fresh = open(&w.a, &w.ride_id, Some(&token(&w.rider_id))).await;
+    send(&mut fresh, json!({"t": "join", "ride_id": w.ride_id})).await;
+    assert_eq!(frame(&mut fresh).await["t"], "joined");
+    w.finish().await;
+}
+
+#[tokio::test]
+async fn an_expired_token_is_closed_with_4401() {
+    let w = World::new().await;
+    let past = chrono::Utc::now().timestamp() as usize - 7200;
+    let expired = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &Claims {
+            sub: w.rider_id.clone(),
+            exp: past + 60,
+            iat: past,
+        },
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap();
+    let mut s = open(&w.a, &w.ride_id, Some(&expired)).await;
+    assert_eq!(close_code(&mut s).await, Some(4401));
+    w.finish().await;
+}
+
+// --- history ---------------------------------------------------------------
+
+#[tokio::test]
+async fn history_is_a_participants_own_conversation_and_nobody_elses() {
+    use api::chat::http::{ListMessagesQuery, history};
+
+    let w = World::new().await;
+    let mut rider = joined(&w, &w.a, &w.rider_id).await;
+    for n in 1..=3 {
+        reply_to(&mut rider, text_send(&format!("m{n}"))).await;
+    }
+    let q = |after_seq, limit| ListMessagesQuery { after_seq, limit };
+
+    let all =
+        history(&w.db, &w.ride_id, &w.driver_id, &q(0, None)).await.unwrap();
+    assert_eq!(all.conversation_id, w.conversation_id);
+    assert_eq!(
+        all.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    let page =
+        history(&w.db, &w.ride_id, &w.rider_id, &q(1, Some(1))).await.unwrap();
+    assert_eq!(
+        page.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![2]
+    );
+
+    let stranger = seed_rider(&w.db).await;
+    let refused = history(&w.db, &w.ride_id, &stranger, &q(0, None)).await;
+    assert!(matches!(
+        refused,
+        Err(redis_store::r_types::AppError::NotFound(_))
+    ));
+    let no_chat =
+        history(&w.db, "no-such-ride", &w.rider_id, &q(0, None)).await;
+    assert!(matches!(
+        no_chat,
+        Err(redis_store::r_types::AppError::NotFound(_))
+    ));
+    w.finish().await;
+}
