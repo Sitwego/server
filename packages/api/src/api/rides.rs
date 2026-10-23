@@ -1635,6 +1635,7 @@ pub async fn cancel_ride(
         )
         .await;
     }
+    crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
 
     let ride_cancel_event = RideCanceledEvent {
         event_id: ulid_string(),
@@ -1913,6 +1914,13 @@ pub async fn accept_ride_request(
                 Activity::ToPickup,
             )
             .await;
+            crate::chat::lifecycle::ride_accepted(
+                &ctx,
+                &ride_id.0,
+                &driver_id,
+                &requested_ride.customer_id,
+            )
+            .await;
 
             let promotion = discount_on_accepted_ride(
                 &ctx,
@@ -1945,6 +1953,14 @@ pub async fn accept_ride_request(
                     ride_id = %ride_id.0,
                     "Idempotent accept: ride already accepted by this driver"
                 );
+                // A no-op unless the first attempt's hook was lost.
+                crate::chat::lifecycle::ride_accepted(
+                    &ctx,
+                    &ride_id.0,
+                    &driver_id,
+                    &ride.customer_id,
+                )
+                .await;
                 let ride_info =
                     get_ride_info(&ctx.redis, DriverId(driver_id.to_owned()))
                         .await;
@@ -2592,6 +2608,7 @@ pub async fn end_ride(
             RideOutcome::Completed,
         )
         .await;
+        crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
 
         location_points_for_rides.push(body.geo_point);
         ctx.r_tx

@@ -11,14 +11,16 @@
 //!    write and are best-effort. A conversation left open past its ride would
 //!    let the two people keep writing, so the sweep closes any open
 //!    conversation whose ride is no longer on a trip (`ride_ended`) or is held
-//!    by another driver (`reassigned`). A non-zero count is logged at warn:
-//!    it means a hook was missed and is worth finding.
+//!    by another driver (`reassigned`), and tells live sessions. A non-zero
+//!    count is logged at warn: it means a hook was missed and is worth finding.
 
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
 
 use crate::APIContext;
+use crate::chat::frames::CloseReason;
+use crate::chat::lifecycle::announce_closed;
 use crate::queries::ride_chat::{ConversationRow, RideChatQueries};
 
 /// What one sweep did.
@@ -62,6 +64,9 @@ pub async fn run_once(ctx: &Arc<APIContext>) -> Sweep {
                     reason = ?conv.close_reason,
                     "Closed a conversation a ride transition left open"
                 );
+                let reason =
+                    conv.close_reason().unwrap_or(CloseReason::RideEnded);
+                announce_closed(ctx, conv, reason).await;
             }
             sweep.repaired = repaired;
         }

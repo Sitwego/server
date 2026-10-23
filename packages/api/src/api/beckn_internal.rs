@@ -618,6 +618,7 @@ async fn beckn_cancel_ride_request(
                 )
                 .await;
             }
+            crate::chat::lifecycle::ride_ended(&ctx, &request_id).await;
 
             let event = RideCanceledEvent {
                 event_id: ulid_string(),

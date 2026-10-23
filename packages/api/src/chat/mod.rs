@@ -14,6 +14,7 @@ pub mod backend;
 pub mod frames;
 pub mod http;
 pub mod hub;
+pub mod lifecycle;
 pub mod limits;
 pub mod presence;
 pub mod quick_replies;
