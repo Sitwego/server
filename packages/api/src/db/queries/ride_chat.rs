@@ -3,18 +3,24 @@
 //! See the migration `202610221300000_ride_chat.sql` for the invariants the
 //! schema enforces, and `crate::chat` for the overall shape.
 //!
-//! The send path is the one place that matters for correctness, and follows
-//! the spec step for step, in one READ COMMITTED transaction:
+//! The send path is the one place that matters for correctness. It follows
+//! the spec's steps, as ONE SQL statement (data-modifying CTEs), so a send
+//! holds a pooled connection for a single round trip:
 //!
 //! 1. Look the `client_msg_id` up. If it was already stored, return the
 //!    original seq: a duplicate is acknowledged again but never re-broadcast.
-//! 2. Claim the next seq by incrementing `last_seq` on the OPEN conversation.
-//!    No row means the conversation is closed. The increment takes the row
-//!    lock, so concurrent sends to one conversation queue here.
-//! 3. Insert the message. A unique violation on `client_msg_id` means a
-//!    concurrent send of the same message won: roll back (undoing the
-//!    increment, so seq stays gapless) and start again at 1, which now finds
-//!    the winner's row.
+//! 2. Otherwise claim the next seq by incrementing `last_seq` on the OPEN
+//!    conversation. No row means the conversation is closed. The increment
+//!    takes the row lock, so concurrent sends to one conversation queue here.
+//! 3. Insert the message under that seq.
+//!
+//! A single statement is atomic. A concurrent send of the same message that
+//! slips past step 1 (both looked before either committed) makes step 3 hit
+//! the unique index; the whole statement then fails, its increment included,
+//! so seq stays gapless, and the retry finds the winner's row at step 1.
+//!
+//! (It used to be a READ COMMITTED transaction of six round trips. At 2,000
+//! sockets with a 5-10 connection pool that starved the pool; see RUNBOOK.md.)
 //!
 //! Publishing to the hub is the caller's job, after this returns.
 
@@ -152,12 +158,6 @@ impl MessageRow {
             created_at: self.created_at.timestamp_millis(),
         })
     }
-}
-
-#[derive(Debug, FromQueryResult)]
-struct StoredAck {
-    seq: i32,
-    created_at: DateTime<FixedOffset>,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -349,19 +349,15 @@ impl RideChatQueries for Database {
         message: &NewMessage,
     ) -> Result<SendOutcome, AppError> {
         for _ in 0..RACE_ATTEMPTS {
-            let attempt = read_committed(self, |tx| async move {
-                let result = send_in(
-                    &tx,
-                    conversation_id,
-                    sender_id,
-                    sender_role,
-                    message,
-                )
-                .await;
-                (tx, result)
-            })
-            .await;
-            match attempt {
+            match send_once(
+                self,
+                conversation_id,
+                sender_id,
+                sender_role,
+                message,
+            )
+            .await
+            {
                 Err(Race::Lost) => continue,
                 Err(Race::Failed(err)) => return Err(err),
                 Ok(outcome) => return Ok(outcome),
@@ -569,54 +565,47 @@ async fn open_in(
     })
 }
 
-async fn send_in(
-    tx: &DatabaseTransaction,
+/// What the send statement found: `sent` (stored now) or `duplicate` (stored
+/// before), with the seq and time. No row: the conversation is closed.
+#[derive(Debug, FromQueryResult)]
+struct SendRow {
+    outcome: String,
+    seq: i32,
+    created_at: DateTime<FixedOffset>,
+}
+
+/// Steps 1-3 of the send path in one statement (see the module docs).
+const SEND_SQL: &str = "
+    WITH existing AS (
+        SELECT seq, created_at FROM ride_conversation_messages
+         WHERE conversation_id = $1 AND client_msg_id = $2
+    ), claimed AS (
+        UPDATE ride_conversations SET last_seq = last_seq + 1
+         WHERE id = $1 AND closed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM existing)
+        RETURNING last_seq
+    ), inserted AS (
+        INSERT INTO ride_conversation_messages
+            (conversation_id, seq, client_msg_id, sender_id, sender_role,
+             kind, body, quick_reply_code)
+        SELECT $1, last_seq, $2, $3, $4, $5, $6, $7 FROM claimed
+        RETURNING seq, created_at
+    )
+    SELECT 'sent' AS outcome, seq, created_at FROM inserted
+    UNION ALL
+    SELECT 'duplicate' AS outcome, seq, created_at FROM existing";
+
+async fn send_once(
+    db: &Database,
     conversation_id: &str,
     sender_id: &str,
     sender_role: Role,
     message: &NewMessage,
 ) -> Result<SendOutcome, Race> {
-    // 1. Already stored?
-    let stored = StoredAck::find_by_statement(stmt(
-        "SELECT seq, created_at FROM ride_conversation_messages \
-         WHERE conversation_id = $1 AND client_msg_id = $2",
-        vec![conversation_id.into(), message.client_msg_id.into()],
-    ))
-    .one(tx)
-    .await?;
-    if let Some(stored) = stored {
-        return Ok(SendOutcome::Duplicate(Ack {
-            client_msg_id: message.client_msg_id,
-            seq: to_seq(stored.seq),
-            created_at: stored.created_at.timestamp_millis(),
-        }));
-    }
-
-    // 2. Claim the next seq on the open conversation.
-    let claimed = tx
-        .query_one(stmt(
-            "UPDATE ride_conversations SET last_seq = last_seq + 1 \
-             WHERE id = $1 AND closed_at IS NULL RETURNING last_seq",
-            vec![conversation_id.into()],
-        ))
-        .await?;
-    let Some(claimed) = claimed else {
-        return Ok(SendOutcome::Closed);
-    };
-    let seq: i32 = claimed.try_get("", "last_seq")?;
-
-    // 3. Store it under that seq.
-    let row = MessageRow::find_by_statement(stmt(
-        &format!(
-            "INSERT INTO ride_conversation_messages \
-                 (conversation_id, seq, client_msg_id, sender_id, \
-                  sender_role, kind, body, quick_reply_code) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             RETURNING {MESSAGE_COLUMNS}"
-        ),
+    let row = SendRow::find_by_statement(stmt(
+        SEND_SQL,
         vec![
             conversation_id.into(),
-            seq.into(),
             message.client_msg_id.into(),
             sender_id.into(),
             role_str(sender_role).into(),
@@ -625,13 +614,29 @@ async fn send_in(
             message.quick_reply_code.clone().into(),
         ],
     ))
-    .one(tx)
-    .await?
-    .ok_or_else(|| {
-        AppError::InternalError("INSERT returned no row".to_string())
-    })?;
+    .one(db.conn())
+    .await?;
 
-    Ok(SendOutcome::Sent(row.into_message()?))
+    Ok(match row {
+        None => SendOutcome::Closed,
+        Some(row) if row.outcome == "duplicate" => {
+            SendOutcome::Duplicate(Ack {
+                client_msg_id: message.client_msg_id,
+                seq: to_seq(row.seq),
+                created_at: row.created_at.timestamp_millis(),
+            })
+        }
+        Some(row) => SendOutcome::Sent(ChatMessage {
+            conversation_id: conversation_id.to_string(),
+            seq: to_seq(row.seq),
+            client_msg_id: message.client_msg_id,
+            sender_role,
+            kind: message.kind,
+            body: message.body.clone(),
+            quick_reply_code: message.quick_reply_code.clone(),
+            created_at: row.created_at.timestamp_millis(),
+        }),
+    })
 }
 
 /// Runs `f` in a READ COMMITTED transaction: waiters on a row lock queue and
