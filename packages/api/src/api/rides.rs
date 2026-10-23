@@ -1690,6 +1690,8 @@ pub struct AcceptedRideResp {
     /// driving toward a rider who is expecting to pay less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promotion: Option<DriverFareSplit>,
+    /// Whether this ride offers in-ride chat (see `chat::availability`).
+    pub chat_available: bool,
 }
 // #[axum_macros::debug_handler]
 pub async fn accept_ride_request(
@@ -1928,12 +1930,20 @@ pub async fn accept_ride_request(
                 requested_ride.fare,
             )
             .await;
+            let chat_available = crate::chat::availability::chat_available(
+                &ctx,
+                &ride_id.0,
+                crate::chat::availability::Counterpart::Rider,
+                &requested_ride.customer_id,
+            )
+            .await;
 
             Ok(Json(AcceptedRideResp {
                 pickup_location,
                 polyline,
                 pickup_fare,
                 promotion,
+                chat_available,
             }))
         }
         Err(err) => {
@@ -1985,11 +1995,19 @@ pub async fn accept_ride_request(
                 let promotion =
                     discount_on_accepted_ride(&ctx, &ride_id.0, ride.fare)
                         .await;
+                let chat_available = crate::chat::availability::chat_available(
+                    &ctx,
+                    &ride_id.0,
+                    crate::chat::availability::Counterpart::Rider,
+                    &ride.customer_id,
+                )
+                .await;
                 return Ok(Json(AcceptedRideResp {
                     pickup_location,
                     polyline,
                     pickup_fare,
                     promotion,
+                    chat_available,
                 }));
             }
 
@@ -2192,10 +2210,13 @@ pub struct GetAcceptedRideByDriverResp {
     pub total_ratings: Option<i32>,
     pub p1: Option<Vec<(f64, f64)>>,
     pub p2: Option<Vec<(f64, f64)>>,
+    /// Whether the CALLER is offered in-ride chat on this ride: the other
+    /// participant's app must support it (see `chat::availability`).
+    pub chat_available: bool,
 }
 pub async fn get_accepted_ride_by_driver(
     Extension(ctx): Extension<Arc<APIContext>>,
-    Extension(_): Extension<String>,
+    Extension(caller_id): Extension<String>,
     Path((ride_id, _driver_id)): Path<(RideId, DriverId)>,
 ) -> Result<Response<GetAcceptedRideByDriverResp>, AppError> {
     let ride_data_resp =
@@ -2298,6 +2319,34 @@ pub async fn get_accepted_ride_by_driver(
             None
         };
 
+        // Relative to the caller: the rider is offered chat when the driver's
+        // app supports it, and the other way round.
+        let counterpart = if caller_id == ride_model.customer_id {
+            Some((
+                crate::chat::availability::Counterpart::Driver,
+                ride_model.driver_id.clone(),
+            ))
+        } else if caller_id == ride_model.driver_id {
+            Some((
+                crate::chat::availability::Counterpart::Rider,
+                ride_model.customer_id.clone(),
+            ))
+        } else {
+            None
+        };
+        let chat_available = match counterpart {
+            Some((side, id)) => {
+                crate::chat::availability::chat_available(
+                    &ctx,
+                    &ride_model.id,
+                    side,
+                    &id,
+                )
+                .await
+            }
+            None => false,
+        };
+
         let res = GetAcceptedRideByDriverResp {
             id: ride_model.id,
             driver_id: DriverId(ride_model.driver_id),
@@ -2343,6 +2392,7 @@ pub async fn get_accepted_ride_by_driver(
                     _ => None,
                 }
             }),
+            chat_available,
         };
         Ok(Response::OK(res))
     } else {

@@ -539,3 +539,44 @@ async fn the_repair_sweep_closes_only_conversations_left_behind() {
         .unwrap();
     assert!(healthy_now.is_open());
 }
+
+#[tokio::test]
+async fn a_reported_app_version_is_kept_until_a_new_one_arrives() {
+    use api::queries::profile::ProfileQueries;
+    use api::schemas::profile;
+    use sea_orm::EntityTrait;
+
+    let _serial = SERIAL.lock().await;
+    let db = connect().await;
+    let user = seed_rider(&db).await;
+    let version = |db: Arc<Database>, user: String| async move {
+        profile::Entity::find_by_id(user)
+            .one(db.conn())
+            .await
+            .unwrap()
+            .unwrap()
+            .backend_app_version
+    };
+
+    db.update_device_info(
+        &user,
+        "android".into(),
+        "t1".into(),
+        Some("0.0.78".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        version(db.clone(), user.clone()).await.as_deref(),
+        Some("0.0.78")
+    );
+
+    // A call without a version (an old build) leaves it alone.
+    db.update_device_info(&user, "android".into(), "t2".into(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        version(db.clone(), user.clone()).await.as_deref(),
+        Some("0.0.78")
+    );
+}

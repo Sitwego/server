@@ -25,6 +25,11 @@ use crate::{
 pub struct UpdateDeviceInfoRequest {
     pub device_type: String,
     pub device_token: String,
+    /// The app's version (e.g. `"0.0.78"`). Optional: builds from before it
+    /// existed do not send it. Decides whether the other side of a ride is
+    /// offered chat (`chat::availability`).
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 /// `PUT /api/profile/device-info`
@@ -37,8 +42,19 @@ pub async fn update_device_info(
 ) -> Result<(), AppError> {
     info!("PUT device-info for profile {profile_id}");
 
+    // Only something that parses as a version is stored, so a malformed value
+    // can never be compared as if it were one.
+    let app_version = body
+        .app_version
+        .filter(|v| crate::chat::availability::parse_version(v).is_some())
+        .map(|v| v.trim().to_string());
     ctx.db
-        .update_device_info(&profile_id, body.device_type, body.device_token)
+        .update_device_info(
+            &profile_id,
+            body.device_type,
+            body.device_token,
+            app_version,
+        )
         .await
         .map_err(|e| AppError::InternalError(e.to_string()))?;
 

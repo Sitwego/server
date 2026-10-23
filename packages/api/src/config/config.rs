@@ -209,6 +209,16 @@ pub struct Config {
     /// How long after a ride ends its participants may still read the chat.
     #[serde(default = "default_chat_readonly_window_hours")]
     pub chat_readonly_window_hours: i64,
+    /// Share of rides (0-100, by ride id) that offer chat while it rolls out.
+    #[serde(default = "default_chat_rollout_percent")]
+    pub chat_rollout_percent: u8,
+    /// Oldest captain-app version that can chat. Empty: any build that
+    /// reports a version (builds from before chat never do).
+    #[serde(default)]
+    pub chat_min_version_captain: String,
+    /// Oldest customer-app version that can chat; empty as above.
+    #[serde(default)]
+    pub chat_min_version_customer: String,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -267,6 +277,10 @@ fn default_chat_retention_days() -> i64 {
 
 fn default_chat_readonly_window_hours() -> i64 {
     24
+}
+
+fn default_chat_rollout_percent() -> u8 {
+    100
 }
 
 /// The SMS provider used to page the safety on-call rota.

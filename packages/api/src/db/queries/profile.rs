@@ -51,6 +51,7 @@ pub trait ProfileQueries {
         profile_id: &str,
         device_type: String,
         device_token: String,
+        app_version: Option<String>,
     ) -> impl std::future::Future<Output = utils::Result<()>> + Send;
 }
 
@@ -181,12 +182,14 @@ impl ProfileQueries for Database {
         profile_id: &str,
         device_type: String,
         device_token: String,
+        app_version: Option<String>,
     ) -> utils::Result<()> {
         let id = profile_id.to_owned();
         self.transaction(move |tx| {
             let id = id.clone();
             let device_type = device_type.clone();
             let device_token = device_token.clone();
+            let app_version = app_version.clone();
             async move {
                 let profile = profile::Entity::find_by_id(&id)
                     .one(&*tx)
@@ -198,6 +201,11 @@ impl ProfileQueries for Database {
                 let mut active: profile::ActiveModel = profile.into();
                 active.client_device_type = ActiveValue::Set(Some(device_type));
                 active.device_token = ActiveValue::Set(Some(device_token));
+                // Absent from builds that predate it: leave what is stored.
+                if let Some(app_version) = app_version {
+                    active.backend_app_version =
+                        ActiveValue::Set(Some(app_version));
+                }
                 active.update(&*tx).await?;
                 Ok(())
             }

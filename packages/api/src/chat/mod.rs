@@ -10,6 +10,7 @@
 //! every event. Clients talk to it over one WebSocket per ride, carrying JSON
 //! text frames (the client library cannot receive binary frames).
 
+pub mod availability;
 pub mod backend;
 pub mod frames;
 pub mod http;
