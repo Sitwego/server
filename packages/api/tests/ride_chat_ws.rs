@@ -757,12 +757,7 @@ async fn a_revoked_token_is_closed_with_4401() {
     let mut s = open(&w.a, &w.ride_id, Some(&old)).await;
     assert_eq!(close_code(&mut s).await, Some(4401));
 
-    // A token from after the revocation still works. Minted in the next
-    // whole second: `revocation::valid_from_from_db` rounds the epoch
-    // (`::BIGINT`) instead of truncating it, so a token from later in the same
-    // second can read as revoked. That is a pre-existing bug, reported
-    // separately, not something chat should paper over.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // A token minted now, even within the second of the revocation, works.
     let mut fresh = open(&w.a, &w.ride_id, Some(&token(&w.rider_id))).await;
     send(&mut fresh, json!({"t": "join", "ride_id": w.ride_id})).await;
     assert_eq!(frame(&mut fresh).await["t"], "joined");

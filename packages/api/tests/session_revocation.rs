@@ -163,3 +163,33 @@ async fn the_answer_survives_losing_the_cache() {
         "the durable record must still answer once the cache is gone"
     );
 }
+
+/// Regression: the epoch is truncated to whole seconds, like `iat`. It used to
+/// be rounded, so a revocation in the second half of a second revoked a token
+/// minted later in that same second (the logout-then-login case).
+#[tokio::test]
+async fn the_epoch_is_truncated_not_rounded() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let db = connect().await;
+    let redis = connect_redis().await;
+    let driver = seed_driver(&db).await;
+    let second = now_secs() - 3_600;
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE profile SET tokens_valid_from = to_timestamp($2) WHERE id = $1",
+            vec![driver.clone().into(), (second as f64 + 0.9).into()],
+        ))
+        .await
+        .unwrap();
+
+    let valid_from =
+        tokens_valid_from(&db, &redis, &driver).await.unwrap().unwrap();
+    assert_eq!(valid_from, second);
+    assert!(
+        !is_revoked(second, valid_from),
+        "a token from that same second survives"
+    );
+    assert!(is_revoked(second - 1, valid_from));
+}

@@ -65,8 +65,11 @@ async fn valid_from_from_db(
         DbBackend::Postgres,
         // EXTRACT gives seconds since the epoch, the same unit as `iat`, so the
         // comparison never depends on how a timestamp is decoded in Rust.
+        // FLOOR, not a bare `::BIGINT` cast: the cast ROUNDS, so a revocation
+        // at hh:mm:ss.7 became ss+1 and revoked a token minted later in that
+        // same second, exactly the logout-then-login case `is_revoked` keeps.
         r#"
-        SELECT EXTRACT(EPOCH FROM tokens_valid_from)::BIGINT AS valid_from
+        SELECT FLOOR(EXTRACT(EPOCH FROM tokens_valid_from))::BIGINT AS valid_from
           FROM profile
          WHERE id = $1
         "#,
