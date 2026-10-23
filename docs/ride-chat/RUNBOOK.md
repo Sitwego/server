@@ -108,6 +108,36 @@ Chat content is personal data under Kenya's Data Protection Act.
 - Nothing else deletes chat.
 - The same sweep closes any conversation still open after its ride ended or changed driver, and tells live sessions.
 
-## Load test
+## Load test and edge check
 
-**Pending (Phase 10).** A k6 WebSocket script will go in `notif_test/loadtest/k6/ride_chat.js`, run at about 5× the expected peak of concurrent active rides. Its results will be recorded here: p95 delivery latency and per-session server memory.
+**Scripts:**
+- `notif_test/loadtest/k6/ride_chat.js` is the k6 test.
+- `ride_chat_edge.sh hold|load` runs it.
+- The rides and tokens come from backend_api's `seed_rides_for_load` test.
+
+The harness starts the release `api` binary on :18090 against a throwaway database.
+
+**Method:**
+- Each k6 VU is one participant, and each pair is one ride.
+- Every socket pings every 20s and sends a message every 10s (hold mode: every 60s), stamped with its send time.
+- Every socket sees every message in its conversation, including its own as echoes, so each one checks that `seq` arrives strictly 1, 2, 3…. **Any gap or duplicate fails the run.**
+
+**Results** (2026-10-23, WSL2 laptop, local Postgres and Redis):
+
+| Run | Sockets | Delivery p95 (median) | Ack p95 | Delivered | Gaps / dups / unexpected closes | API RSS |
+|---|---|---|---|---|---|---|
+| Hold through Pingora, 15 min | 2 | 32ms (17ms) | 31ms | 30 | 0 / 0 / 0 | 745 → 758MB |
+| 100 rides, 3 min | 200 | 50ms (10ms) | 54ms | 3,339 | 0 / 0 / 0 | 745 → 798MB |
+| **1,000 rides (5× the 200 peak), 3 min, pool 10** | 2,000 | **11ms (5ms)** | 45ms | 31,354 | 0 / 0 / 0 | 743 → 801MB |
+| 1,000 rides, 3 min, pool 5 | 2,000 | 13ms (6ms) | 45ms | 31,621 | 0 / 0 / 0 | 745 → 1,094MB |
+
+- **Edge:** the hold test went through the unmodified `vm/pingora-proxy` image, using TLS and a self-signed cert for `backend-api.sitwego.test`. The socket stayed open for 15 minutes.
+- **Outliers:** each run had single deliveries of 8–9s, against p99s far below that. Find out what these are before relying on a sub-second delivery SLO.
+- **Memory:** the allocator (mimalloc) keeps freed memory, so peak RSS is noisy. Budget **roughly 30–175KB per socket** on top of the ~745MB baseline.
+- **Database pool sizes:** `DATABASE_MAX_CONNECTIONS` is 5 in the k8s secrets, 10 in `vm/.env.example`, and 5 in the local `.env`. Both 5 and 10 pass at 5× peak. The send path holds a connection for one statement.
+- **Load generator:** the load runs used k6 natively, not in a container. Docker's `host.docker.internal` proxy dropped about 5% of 1,000 concurrent connects before they reached the API, which would have measured the proxy, not the server.
+
+**What the first 5× run found:**
+- The send path used to be a transaction of six round trips. With a pool of 5 and slow WSL disk syncs, that starved the pool: connection acquires waited about 10s, delivery p95 reached 13.5s, and 1,709 sessions were closed with 1013.
+- The fix was making each send one statement (`31d3c77`). Those 1013 closes also went unlogged; each one now logs `tag=chat_backend_error` (`0a22970`).
+- Even during that overload, no message was lost or duplicated. The 1013s tell clients to reconnect, and their outboxes resend.
