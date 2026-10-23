@@ -140,6 +140,11 @@ async fn main() -> Result<()> {
         .with_state(api_ctx.clone());
     public_router = public_router.merge(auth_handlers(api_ctx.clone()));
 
+    // Ride chat. Started before serving so the hub reader is anchored before
+    // the first socket can join.
+    let chat = api::chat::ws::ChatServer::start(api_ctx.clone()).await;
+    public_router = public_router.merge(api::chat::ws::router(chat.clone()));
+
     let auth_router: Router<()> = Router::new()
         .merge(handlers(api_ctx.clone()))
         .layer(ServiceBuilder::new().layer(middleware::from_fn_with_state(
@@ -241,7 +246,7 @@ async fn main() -> Result<()> {
     let listener = TcpListener::bind(&address).await.unwrap();
     info!("🚀 Server running at http://localhost:{}", address.port());
     axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown(chat.drain.clone()))
         .await
         .unwrap();
 
@@ -307,9 +312,45 @@ pub(crate) async fn update_subscriptions(
     Ok(scheduler)
 }
 
+/// How long chat sockets get to say `closed{reconnect}` and finish. Must
+/// stay well inside the container's stop grace period (30s, see
+/// docs/ride-chat/RUNBOOK.md) so axum can then drain HTTP requests.
+const CHAT_DRAIN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// Waits for a stop signal, then drains chat sockets before letting axum
+/// finish: axum's graceful shutdown does not wait for upgraded connections.
+async fn shutdown(chat_drain: ws_server::Drain) {
+    shutdown_signal().await;
+    let live = chat_drain.live();
+    let left = chat_drain.drain(CHAT_DRAIN_TIMEOUT).await;
+    info!(tag = "chat_drain", live, left, "Chat sockets drained");
+}
+
+/// Ctrl+C, or SIGTERM from the container runtime. Before SIGTERM was handled
+/// here the API, running as PID 1, ignored it, and every deploy waited out the
+/// grace period and then SIGKILLed it mid-request.
 async fn shutdown_signal() {
-    tokio::signal::ctrl_c().await.expect("failed to install Ctrl+C handler");
-    info!("Received Ctrl+C, shutting down...");
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )
+        .expect("failed to install SIGTERM handler")
+        .recv()
+        .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => info!("Received Ctrl+C, shutting down..."),
+        _ = terminate => info!("Received SIGTERM, shutting down..."),
+    }
 }
 
 pub(crate) async fn setup_database(

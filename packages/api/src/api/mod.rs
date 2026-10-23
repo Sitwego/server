@@ -342,6 +342,12 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         // Safety incidents (each handler 404s unless enabled). Raising an
         // alert is deliberately NOT rate-limited: it must never refuse a
         // rider with a live ride, and it is idempotent per ride.
+        // Ride chat history. The chat socket itself is public (it
+        // authenticates after the upgrade; see `chat::ws`).
+        .route(
+            "/api/rides/{ride_id}/chat/messages",
+            get(crate::chat::http::list_messages).layer(user_layer.clone()),
+        )
         .route("/api/safety/incidents", post(safety::create_incident))
         .route(
             "/api/safety/incidents/{id}",

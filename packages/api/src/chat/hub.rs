@@ -74,6 +74,27 @@ pub enum HubEvent {
     Resync,
 }
 
+/// Publishes without a [`Hub`]: for code that only announces events (the
+/// ride handlers closing a conversation), not hosting sessions. Only after
+/// the transaction committed.
+pub async fn publish_to(
+    redis: &RedisConnectionPool,
+    stream: &str,
+    conversation_id: &str,
+    event: &HubEvent,
+) -> Result<(), AppError> {
+    let encoded = serde_json::to_string(event)
+        .map_err(|e| AppError::InternalError(e.to_string()))?;
+    redis
+        .xadd(
+            stream,
+            vec![("cid", conversation_id), ("ev", encoded.as_str())],
+            STREAM_MAXLEN,
+        )
+        .await
+        .map_err(|e| AppError::InternalError(e.to_string()))
+}
+
 pub struct Hub {
     redis: Arc<RedisConnectionPool>,
     stream: String,
@@ -102,16 +123,7 @@ impl Hub {
         conversation_id: &str,
         event: &HubEvent,
     ) -> Result<(), AppError> {
-        let encoded = serde_json::to_string(event)
-            .map_err(|e| AppError::InternalError(e.to_string()))?;
-        self.redis
-            .xadd(
-                &self.stream,
-                vec![("cid", conversation_id), ("ev", encoded.as_str())],
-                STREAM_MAXLEN,
-            )
-            .await
-            .map_err(|e| AppError::InternalError(e.to_string()))
+        publish_to(&self.redis, &self.stream, conversation_id, event).await
     }
 
     /// Events for one conversation from now on.

@@ -7,6 +7,8 @@ use axum::{
     middleware::Next,
     response::IntoResponse,
 };
+use db_store::Database;
+use redis_store::RedisConnectionPool;
 use utils::Error;
 
 use crate::{
@@ -88,9 +90,19 @@ pub async fn auth_middleware(
 /// The alert is what makes the trade honest: `tag=revocation_check_failed` must
 /// page someone, because while it fires this control is off.
 async fn is_session_revoked(app_state: &APIContext, claims: &Claims) -> bool {
+    session_revoked(&app_state.db, &app_state.redis, claims).await
+}
+
+/// [`is_session_revoked`] for callers that hold the database and Redis but
+/// not a whole `APIContext` (the chat socket, which authenticates itself).
+pub(crate) async fn session_revoked(
+    db: &Database,
+    redis: &Arc<RedisConnectionPool>,
+    claims: &Claims,
+) -> bool {
     let valid_from = crate::queries::session_revocation::tokens_valid_from(
-        &app_state.db,
-        &app_state.redis,
+        db,
+        redis,
         &claims.sub,
     )
     .await;

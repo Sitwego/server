@@ -225,6 +225,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-cron-scheduler",
+ "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",
@@ -234,6 +235,7 @@ dependencies = [
  "utils",
  "uuid",
  "wiremock",
+ "ws_server",
 ]
 
 [[package]]

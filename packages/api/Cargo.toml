@@ -14,6 +14,7 @@ name = "api"
 [dependencies]
 async-trait.workspace = true
 notif_api.workspace = true
+ws_server.workspace = true
 email_api.workspace = true
 axum.workspace = true
 anyhow.workspace = true
@@ -87,6 +88,9 @@ wiremock = "0.6"
 # Property tests for the promotion discount rules: the D8/D2 invariants must
 # hold for every fare and rule configuration, not just the cases we thought of.
 proptest = "1.5"
+# A real WebSocket client for the ride chat end-to-end tests. Same version
+# axum's server side uses.
+tokio-tungstenite = "0.28"
 
 [features]
 default = ["reqwest", "reqwest-multipart", "reqwest-middleware", "reqwest-json"]

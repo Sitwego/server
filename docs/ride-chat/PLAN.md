@@ -257,7 +257,7 @@ All backend code goes in `packages/api/src/chat/`.
     - `main.rs`:
       - `shutdown_signal` gains SIGTERM;
       - `Drain::drain(1012, 10s)` runs before axum shutdown, and each session sends `Closed{RECONNECT}` first;
-      - TCP keepalive on the listener;
+      - no TCP keepalive change: the WebSocket ping every 20s with a 10s pong deadline already detects dead peers, and changing the listener would affect every HTTP connection;
       - the kill switch `RIDE_CHAT_ENABLED` (close 1013 right after the upgrade).
     - Tests: auth close codes, and graceful shutdown where every session receives `Closed{RECONNECT}`.
 

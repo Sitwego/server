@@ -112,4 +112,4 @@ Authorization: Bearer <jwt>
 → 200 { "conversation_id": "...", "messages": [ <message>, ... ] }
 ```
 
-Participants only. This endpoint is a normal HTTP route, so failures are HTTP statuses: 401 (with `x-expired-token` when the token expired), 403, and 404 when the ride has no conversation.
+Participants only, and each participant sees only their own conversation (a previous driver's stays hidden). This endpoint is a normal HTTP route, so failures are HTTP statuses: 401 (with `x-expired-token` when the token expired), and 404 both for a ride with no chat and for a ride the caller isn't part of. The two are deliberately indistinguishable, so outsiders can't probe which rides have a chat.

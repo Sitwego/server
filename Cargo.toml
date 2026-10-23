@@ -29,6 +29,7 @@ payment = { path = "packages/payment"}
 email_api = { path = "packages/email_api" }
 notif_api = { path = "packages/notif_api" }
 sms_api   = { path = "packages/sms_api" }
+ws_server = { path = "packages/ws_server" }
 shared_macro = {path = "packages/shared_macro"}
 nanoid = "0.4.0"
 argon2 = "0.5.0"

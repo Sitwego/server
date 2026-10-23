@@ -201,6 +201,14 @@ pub struct Config {
     /// docs/ride-chat/RUNBOOK.md.
     #[serde(default = "default_chat_retention_days")]
     pub chat_retention_days: i64,
+    /// Server-side kill switch for in-ride chat. Off by default: the backend
+    /// ships dark. When off, chat sockets are closed with 1013 and the ride
+    /// payloads report `chat_available: false`.
+    #[serde(default)]
+    pub ride_chat_enabled: bool,
+    /// How long after a ride ends its participants may still read the chat.
+    #[serde(default = "default_chat_readonly_window_hours")]
+    pub chat_readonly_window_hours: i64,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -255,6 +263,10 @@ fn default_online_session_grace_secs() -> i64 {
 
 fn default_chat_retention_days() -> i64 {
     90
+}
+
+fn default_chat_readonly_window_hours() -> i64 {
+    24
 }
 
 /// The SMS provider used to page the safety on-call rota.

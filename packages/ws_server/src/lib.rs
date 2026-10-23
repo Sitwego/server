@@ -21,6 +21,7 @@
 mod drain;
 mod socket;
 
+pub use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 pub use drain::{Drain, DrainGuard};
 pub use socket::{FrameError, Inbound, Limits, Outgoing, serve};
 
