@@ -319,3 +319,33 @@ async fn ride_chat_against_the_real_binary() {
         started.elapsed().as_secs_f64()
     );
 }
+
+/// Seeds `CHAT_SEED_RIDES` accepted rides, each with its open conversation,
+/// into `TEST_DATABASE_URL`, and writes `[{ride_id, rider_token,
+/// driver_token}]` to `CHAT_SEED_OUT` for the k6 chat scripts
+/// (notif_test/loadtest/k6/ride_chat.js). Tokens are signed with
+/// `JWT_SECRETE_KEY`.
+#[tokio::test]
+#[ignore = "seeding helper for the chat edge/load tests"]
+async fn seed_rides_for_load() {
+    use api::queries::ride_chat::RideChatQueries;
+
+    let n: usize = env("CHAT_SEED_RIDES").parse().expect("a number");
+    let out = env("CHAT_SEED_OUT");
+    let db = connect().await;
+    let mut rides = Vec::with_capacity(n);
+    for _ in 0..n {
+        let rider = seed_rider(&db).await;
+        let driver = seed_driver(&db).await;
+        let ride_id =
+            seed_ride_request(&db, &rider, &driver, 500, "Accepted").await;
+        db.chat_open_for_assignment(&ride_id, &driver, &rider).await.unwrap();
+        rides.push(json!({
+            "ride_id": ride_id,
+            "rider_token": token(&rider),
+            "driver_token": token(&driver),
+        }));
+    }
+    std::fs::write(&out, serde_json::to_vec(&rides).unwrap()).unwrap();
+    println!("[seed] {n} rides -> {out}");
+}
