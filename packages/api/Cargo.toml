@@ -91,6 +91,9 @@ proptest = "1.5"
 # A real WebSocket client for the ride chat end-to-end tests. Same version
 # axum's server side uses.
 tokio-tungstenite = "0.28"
+# HTTP client for the ride chat smoke test against the real binary
+# (tests/ride_chat_smoke.rs). Same version utils already locks.
+reqwest = { version = "0.12.15", default-features = false, features = ["json"] }
 
 [features]
 default = ["reqwest", "reqwest-multipart", "reqwest-middleware", "reqwest-json"]
