@@ -76,11 +76,14 @@ pub fn notify(
     let (_, recipient_id) = recipient(conv, message);
     let title = title(message.sender_role);
     let body = preview(message);
+    // FCM data values must be strings. `category` routes the tap in the
+    // driver app (notificationRouter), `type` in the rider app.
     let data = json!({
+        "category": "ride_chat",
         "type": "ride_chat",
         "ride_id": conv.ride_id,
         "conversation_id": conv.id,
-        "seq": message.seq,
+        "seq": message.seq.to_string(),
     });
     let tag = conv.id.clone();
     crate::notif::spawn_notify(db, notif, recipient_id, move |b| {

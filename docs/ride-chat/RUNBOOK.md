@@ -11,7 +11,7 @@ Operating the in-ride chat between a rider and their driver. The design is in [P
   - `chat:events` stream: cross-replica fan-out, `MAXLEN ~100000`;
   - `chat:online:{conversation}:{role}` sorted sets: presence;
   - `rl:token_bucket:user:{id}:chat_send`: the send limit.
-- **Push:** the existing Gorush client, Android channel `ride-chat`.
+- **Push:** the existing Gorush client, Android channel `ride-chat`. The data is `{category: "ride_chat", type: "ride_chat", ride_id, conversation_id, seq}`, all strings (FCM requires it). The driver app routes taps on `category`, the rider app on `type`.
 
 ## Configuration
 

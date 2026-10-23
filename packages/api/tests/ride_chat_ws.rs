@@ -423,7 +423,8 @@ async fn an_offline_recipient_is_pushed_and_an_online_one_is_not() {
     assert_eq!(n["data"]["type"], "ride_chat");
     assert_eq!(n["data"]["ride_id"], w.ride_id.as_str());
     assert_eq!(n["data"]["conversation_id"], w.conversation_id.as_str());
-    assert_eq!(n["data"]["seq"], 1);
+    assert_eq!(n["data"]["seq"], "1", "FCM data values are strings");
+    assert_eq!(n["data"]["category"], "ride_chat");
     assert_eq!(
         n["android"]["notification"]["tag"],
         w.conversation_id.as_str()
