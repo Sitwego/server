@@ -30,6 +30,8 @@ struct Fake {
     routes: Mutex<HashMap<String, broadcast::Sender<Arc<HubEvent>>>>,
     presence: Mutex<HashMap<Role, Vec<String>>>,
     rate_limited: Mutex<Option<u32>>,
+    /// The seq of every message `notify_if_offline` was asked about.
+    pushed: Mutex<Vec<u32>>,
     /// Runs once, inside the first `messages_after`: something that happens
     /// while the session is reading its backlog.
     during_backlog: Mutex<Option<Hook>>,
@@ -255,6 +257,14 @@ impl ChatBackend for Fake {
 
     async fn admit_send(&self, _sender: &str) -> Result<Option<u32>, AppError> {
         Ok(*self.rate_limited.lock().unwrap())
+    }
+
+    async fn notify_if_offline(
+        &self,
+        _conv: &ConversationRow,
+        message: &ChatMessage,
+    ) {
+        self.pushed.lock().unwrap().push(message.seq);
     }
 }
 
@@ -840,4 +850,25 @@ async fn a_client_that_goes_away_leaves_presence() {
         .unwrap();
     assert_eq!(ended, Ended::ClientGone);
     assert!(fake.presence.lock().unwrap()[&Role::Driver].is_empty());
+}
+
+#[tokio::test]
+async fn only_a_newly_stored_message_is_considered_for_push() {
+    let fake = Fake::with_open_conversation();
+    let mut c = connect(&fake, RIDER);
+    c.join(Some(CONV), 0);
+    c.joined().await;
+
+    let msg = text("are you close?");
+    c.send(ClientFrame::Send(msg.clone()));
+    c.frame().await; // ack
+    c.message().await; // echo
+    c.send(ClientFrame::Send(msg)); // duplicate
+    c.frame().await;
+    c.send(ClientFrame::Typing);
+    c.send(ClientFrame::Read(Read { up_to_seq: 1 }));
+    c.send(ClientFrame::Ping(crate::chat::frames::Ping { nonce: 1 }));
+    assert_eq!(c.frame().await, ServerFrame::Pong(Pong { nonce: 1 }));
+
+    assert_eq!(*fake.pushed.lock().unwrap(), vec![1]);
 }

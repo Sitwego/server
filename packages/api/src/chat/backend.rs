@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use db_store::Database;
+use notif_api::GorushClient;
 use redis_store::r_types::AppError;
 use redis_store::rate_limit::{Limiter, RedisLimiter};
 use tokio::sync::broadcast;
@@ -19,6 +20,7 @@ use super::frames::{ChatMessage, Role};
 use super::hub::{Hub, HubEvent};
 use super::limits;
 use super::presence::Presence;
+use super::push;
 use crate::queries::ride_chat::{
     ConversationRow, NewMessage, RideChatQueries, SendOutcome,
 };
@@ -101,6 +103,14 @@ pub trait ChatBackend: Send + Sync + 'static {
         &self,
         sender_id: &str,
     ) -> impl Future<Output = Result<Option<u32>, AppError>> + Send;
+
+    /// Pushes `message` to its recipient if they have no live session.
+    /// Never fails: a push is a courtesy, the message is already stored.
+    fn notify_if_offline(
+        &self,
+        conv: &ConversationRow,
+        message: &ChatMessage,
+    ) -> impl Future<Output = ()> + Send;
 }
 
 pub struct LiveBackend {
@@ -108,6 +118,8 @@ pub struct LiveBackend {
     pub hub: Arc<Hub>,
     pub presence: Presence,
     pub limiter: RedisLimiter,
+    /// `None` turns push off (tests that do not exercise it).
+    pub notif: Option<Arc<GorushClient>>,
 }
 
 /// A publish that fails leaves a committed message undelivered until the
@@ -240,5 +252,30 @@ impl ChatBackend for LiveBackend {
         Ok((!decision.allowed).then(|| {
             u32::try_from(decision.retry_after_ms.max(1)).unwrap_or(u32::MAX)
         }))
+    }
+
+    async fn notify_if_offline(
+        &self,
+        conv: &ConversationRow,
+        message: &ChatMessage,
+    ) {
+        let Some(notif) = &self.notif else {
+            return;
+        };
+        let (role, _) = push::recipient(conv, message);
+        // If presence cannot be read, push anyway: a notification for someone
+        // who turns out to be connected is cheaper than a missed message.
+        let online =
+            self.presence.is_online(&conv.id, role).await.unwrap_or(false);
+        if !online {
+            tracing::info!(
+                tag = "chat_push_fallback",
+                conversation_id = %conv.id,
+                ride_id = %conv.ride_id,
+                seq = message.seq,
+                "Recipient offline; pushing"
+            );
+            push::notify(self.db.clone(), notif.clone(), conv, message);
+        }
     }
 }

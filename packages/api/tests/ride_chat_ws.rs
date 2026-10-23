@@ -42,11 +42,22 @@ async fn replica(
     stream: &str,
     enabled: bool,
 ) -> Replica {
+    replica_with_push(db, redis, stream, enabled, None).await
+}
+
+async fn replica_with_push(
+    db: &Arc<Database>,
+    redis: &Arc<RedisConnectionPool>,
+    stream: &str,
+    enabled: bool,
+    notif: Option<Arc<notif_api::GorushClient>>,
+) -> Replica {
     let chat = ChatServer::from_parts(ChatParts {
         db: db.clone(),
         redis: redis.clone(),
         jwt_secret: SECRET.into(),
         stream: stream.into(),
+        notif,
         enabled,
         session: SessionConfig::default(),
         limits: Limits::default(),
@@ -336,5 +347,98 @@ async fn the_ride_ending_closes_both_sides() {
         );
         assert_eq!(close_code(socket).await, Some(1000));
     }
+    w.finish().await;
+}
+
+/// Gives a profile a device to push to.
+async fn give_device(db: &Database, profile_id: &str, token: &str) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    db.conn()
+        .execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE profile SET device_token = $2, client_device_type = 'android' \
+             WHERE id = $1",
+            vec![profile_id.into(), token.into()],
+        ))
+        .await
+        .unwrap();
+}
+
+/// The push requests Gorush has received so far, once at least `n` arrived
+/// (or after 2s).
+async fn pushes(gorush: &wiremock::MockServer, n: usize) -> Vec<Value> {
+    for _ in 0..40 {
+        let got = gorush.received_requests().await.unwrap_or_default();
+        if got.len() >= n {
+            return got
+                .iter()
+                .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    gorush
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_offline_recipient_is_pushed_and_an_online_one_is_not() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let gorush = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/push"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"counts": 1, "success": "ok"})),
+        )
+        .mount(&gorush)
+        .await;
+
+    let w = World::new().await;
+    give_device(&w.db, &w.driver_id, "driver-device-token").await;
+    let notif = Arc::new(notif_api::GorushClient::new(gorush.uri()));
+    let with_push =
+        replica_with_push(&w.db, &w.redis, &w.stream, true, Some(notif)).await;
+
+    // The driver is not connected anywhere.
+    let mut rider = joined(&w, &with_push, &w.rider_id).await;
+    let long = "x".repeat(150);
+    send(&mut rider, json!({"t": "send", "client_msg_id": Uuid::new_v4(), "kind": "text", "body": long})).await;
+    frame(&mut rider).await; // ack
+
+    let sent = pushes(&gorush, 1).await;
+    assert_eq!(sent.len(), 1, "one push for the offline driver");
+    let n = &sent[0]["notifications"][0];
+    assert_eq!(n["tokens"], json!(["driver-device-token"]));
+    assert_eq!(n["title"], "Message from your rider");
+    assert_eq!(n["message"].as_str().unwrap().chars().count(), 100);
+    assert_eq!(n["priority"], "high");
+    assert_eq!(n["data"]["type"], "ride_chat");
+    assert_eq!(n["data"]["ride_id"], w.ride_id.as_str());
+    assert_eq!(n["data"]["conversation_id"], w.conversation_id.as_str());
+    assert_eq!(n["data"]["seq"], 1);
+    assert_eq!(
+        n["android"]["notification"]["tag"],
+        w.conversation_id.as_str()
+    );
+
+    // Typing and read receipts never push, even to an offline driver.
+    send(&mut rider, json!({"t": "typing"})).await;
+    send(&mut rider, json!({"t": "read", "up_to_seq": 1})).await;
+
+    // Once the driver is connected (on another replica), no more pushes.
+    let _driver = joined(&w, &w.b, &w.driver_id).await;
+    send(&mut rider, json!({"t": "send", "client_msg_id": Uuid::new_v4(), "kind": "text", "body": "here?"})).await;
+    frame(&mut rider).await; // echo of the first message
+    frame(&mut rider).await; // ack
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(pushes(&gorush, 1).await.len(), 1);
     w.finish().await;
 }

@@ -17,6 +17,7 @@ pub mod hub;
 pub mod lifecycle;
 pub mod limits;
 pub mod presence;
+pub mod push;
 pub mod quick_replies;
 pub mod session;
 pub mod ws;

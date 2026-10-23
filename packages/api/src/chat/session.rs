@@ -471,8 +471,9 @@ impl<B: ChatBackend> Active<'_, B> {
                 // own copy arrives back through the hub like everyone else's.
                 let _ = self
                     .backend
-                    .publish(&self.conv.id, HubEvent::Message(stored))
+                    .publish(&self.conv.id, HubEvent::Message(stored.clone()))
                     .await;
+                self.backend.notify_if_offline(&self.conv, &stored).await;
                 Ok(())
             }
             // Acknowledged again, never re-broadcast.

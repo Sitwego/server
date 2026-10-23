@@ -34,6 +34,7 @@ use super::session::{self, Caller, CloseCode, Outgoing, SessionConfig};
 use crate::APIContext;
 use crate::auth_token::Claims;
 use db_store::Database;
+use notif_api::GorushClient;
 use redis_store::RedisConnectionPool;
 
 type SocketOut = ws_server::Outgoing<ServerFrame>;
@@ -58,6 +59,8 @@ pub struct ChatParts {
     pub redis: Arc<RedisConnectionPool>,
     pub jwt_secret: String,
     pub stream: String,
+    /// Push for offline recipients; `None` turns it off.
+    pub notif: Option<Arc<GorushClient>>,
     pub enabled: bool,
     pub session: SessionConfig,
     pub limits: Limits,
@@ -74,6 +77,7 @@ impl ChatServer {
             redis: ctx.redis.clone(),
             jwt_secret: ctx.config.jwt_secrete_key.clone(),
             stream: CHAT_EVENTS_STREAM.to_string(),
+            notif: Some(ctx.notif.clone()),
             enabled: ctx.config.ride_chat_enabled,
             session: SessionConfig {
                 readonly_window: chrono::Duration::hours(
@@ -112,6 +116,7 @@ impl ChatServer {
             presence: Presence::new(parts.redis.clone()),
             limiter: redis_store::rate_limit::RedisLimiter::new(&parts.redis),
             hub,
+            notif: parts.notif,
         });
         Arc::new(Self {
             db: parts.db,
