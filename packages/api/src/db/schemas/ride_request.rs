@@ -59,6 +59,14 @@ impl RideRequestStatus {
         RideRequestStatus::Waitingforrider,
         RideRequestStatus::Inprogress,
     ];
+
+    /// Between a driver accepting the ride and the rider getting in: the
+    /// part of the trip that ride chat is open for.
+    pub const BEFORE_PICKUP: [RideRequestStatus; 3] = [
+        RideRequestStatus::Accepted,
+        RideRequestStatus::Arrived,
+        RideRequestStatus::Waitingforrider,
+    ];
 }
 // Entity definition
 #[derive(

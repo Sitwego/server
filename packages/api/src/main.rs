@@ -122,7 +122,10 @@ async fn main() -> Result<()> {
             "/get-profile-image/{ulid}/{path_id}",
             get(docs::get_profile_photo),
         )
+        // Legacy STK callback: honours only prompts sent before the
+        // tokenised route existed, and goes inert once they expire.
         .route("/mpesa/callback", post(payment::mpesa_callback_url))
+        .route("/mpesa/callback/{token}", post(payment::mpesa_stk_callback))
         // B2C outcome callbacks. Public because Safaricom calls them, but the
         // `{token}` segment is checked in constant time inside the handlers —
         // M-Pesa signs nothing, so the unguessable URL plus a network allowlist

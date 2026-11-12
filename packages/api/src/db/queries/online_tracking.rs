@@ -563,6 +563,14 @@ pub trait OnlineTrackingQueries {
         limit: u64,
         offset: u64,
     ) -> impl Future<Output = Result<Vec<String>, AppError>> + Send;
+
+    /// When the server recorded `driver_id` arriving at the pickup for
+    /// `ride_id`, if it did. The server-side clock for the waiting charge.
+    fn tracking_arrived_at(
+        &self,
+        driver_id: &str,
+        ride_id: &str,
+    ) -> impl Future<Output = Result<Option<DateTime<Utc>>, AppError>> + Send;
 }
 
 impl OnlineTrackingQueries for Database {
@@ -962,6 +970,27 @@ impl OnlineTrackingQueries for Database {
             return Ok(Vec::new());
         }
         active_rides_in(self.conn(), driver_ids).await
+    }
+
+    async fn tracking_arrived_at(
+        &self,
+        driver_id: &str,
+        ride_id: &str,
+    ) -> Result<Option<DateTime<Utc>>, AppError> {
+        #[derive(FromQueryResult)]
+        struct Arrival {
+            started_at: DateTime<FixedOffset>,
+        }
+        Ok(Arrival::find_by_statement(stmt(
+            "SELECT started_at FROM driver_activity_intervals \
+             WHERE ride_request_id = $1 AND driver_id = $2 \
+             AND state = 'WAITING_AT_PICKUP'",
+            vec![ride_id.into(), driver_id.into()],
+        ))
+        .one(self.conn())
+        .await
+        .map_err(db_err)?
+        .map(|arrival| arrival.started_at.to_utc()))
     }
 
     async fn tracking_started_at(&self) -> Result<DateTime<Utc>, AppError> {

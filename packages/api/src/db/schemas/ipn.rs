@@ -29,6 +29,11 @@ pub struct Model {
     pub result_desc: Option<String>,
     #[sea_orm(column_type = "String(StringLen::N(26))", indexed)]
     pub driver_id: String,
+    #[sea_orm(column_type = "String(StringLen::N(26))", nullable)]
+    pub subscription_id: Option<String>,
+    /// What the server asked M-Pesa to collect. NULL on rows written before
+    /// collection was a state machine.
+    pub expected_amount: Option<Decimal>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -51,6 +56,8 @@ impl ActiveModelBehavior for ActiveModel {
             phone_number: ActiveValue::NotSet,
             result_desc: ActiveValue::NotSet,
             driver_id: ActiveValue::NotSet,
+            subscription_id: ActiveValue::NotSet,
+            expected_amount: ActiveValue::NotSet,
         }
     }
 }

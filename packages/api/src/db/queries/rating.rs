@@ -1,3 +1,4 @@
+use super::driver_stats::{acceptance_rate, cancellation_rate};
 use crate::{
     schemas::{customer_rating, driver, driver_rating, driver_stats},
     types::{CustomerId, DriverId, RideId},
@@ -370,8 +371,9 @@ const BREAKDOWN_SQL: &str = "
     GROUP BY rating_value
 ";
 
-/// Recent reviews show the composite star instead of the raw rating_value.
-const RECENT_REVIEWS_SQL: &str = "
+/// Reviews, newest first, show the composite star instead of the raw
+/// rating_value.
+const REVIEWS_SQL: &str = "
     SELECT
         dr.id,
         ROUND(
@@ -390,9 +392,12 @@ const RECENT_REVIEWS_SQL: &str = "
     FROM driver_rating dr
     JOIN profile p ON p.id = dr.customer_id
     WHERE dr.driver_id = $1
-    ORDER BY dr.created_at DESC
-    LIMIT 10
+    ORDER BY dr.created_at DESC, dr.id DESC
+    LIMIT $2 OFFSET $3
 ";
+
+/// How many reviews the legacy rating summary carries.
+const SUMMARY_REVIEW_COUNT: u64 = 10;
 
 #[derive(Debug, FromQueryResult)]
 struct StarCountRow {
@@ -443,6 +448,41 @@ fn mask_rider_name(first_name: &str, last_name: &str) -> String {
     }
 }
 
+/// The rating half of a driver's performance: everything in the rating
+/// summary except the reviews themselves.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RatingOverview {
+    pub average: f32,
+    pub total_reviews: i64,
+    pub recommend_percent: i32,
+    pub breakdown: Vec<StarBreakdown>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverPerformance {
+    /// Percentage of received offers the driver accepted; `null` until they
+    /// have received one.
+    pub acceptance_rate: Option<f64>,
+    /// Percentage of accepted rides the driver cancelled; `null` until they
+    /// have accepted one.
+    pub cancellation_rate: Option<f64>,
+    pub offers_received: i32,
+    pub offers_accepted: i32,
+    pub accepted_rides_cancelled: i32,
+    pub completed_rides: i32,
+    pub rating: RatingOverview,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverReviewsPage {
+    pub reviews: Vec<RecentReviewData>,
+    /// Whether another page follows this one.
+    pub has_more: bool,
+}
+
 pub trait DriverRatingSummary {
     fn get_driver_rating_summary(
         &self,
@@ -450,6 +490,129 @@ pub trait DriverRatingSummary {
     ) -> impl std::future::Future<
         Output = Result<Option<RatingSummaryData>, AppError>,
     > + Send;
+    /// Acceptance and cancellation rates with the rating overview. `None`
+    /// when there is no such driver.
+    fn get_driver_performance(
+        &self,
+        driver_id: &str,
+    ) -> impl std::future::Future<
+        Output = Result<Option<DriverPerformance>, AppError>,
+    > + Send;
+    /// One page of the driver's reviews, newest first.
+    fn get_driver_reviews(
+        &self,
+        driver_id: &str,
+        limit: u64,
+        offset: u64,
+    ) -> impl std::future::Future<Output = Result<DriverReviewsPage, AppError>> + Send;
+}
+
+/// The driver's stats row, or `None` when there is no such driver. A driver
+/// without a stats row yet reads as one with nothing counted.
+async fn driver_stats_row(
+    db: &Database,
+    driver_id: &str,
+) -> Result<Option<Option<driver_stats::Model>>, AppError> {
+    let driver_exists = driver::Entity::find_by_id(driver_id)
+        .one(db.conn())
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?
+        .is_some();
+
+    if !driver_exists {
+        return Ok(None);
+    }
+
+    driver_stats::Entity::find_by_id(driver_id)
+        .one(db.conn())
+        .await
+        .map(Some)
+        .map_err(|e| AppError::DatabaseError(e.to_string()))
+}
+
+async fn rating_overview(
+    db: &Database,
+    driver_id: &str,
+    stats: Option<&driver_stats::Model>,
+) -> Result<RatingOverview, AppError> {
+    let average = stats
+        .and_then(|s| s.total_rating_score)
+        .map(|v| ((v * 10.0).round() / 10.0) as f32)
+        .unwrap_or(0.0);
+
+    let star_rows =
+        StarCountRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            BREAKDOWN_SQL,
+            [driver_id.into()],
+        ))
+        .all(db.conn())
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+
+    let total_reviews: i64 = star_rows.iter().map(|r| r.cnt).sum();
+
+    let mut counts = [0i64; 6]; // index 1..=5
+    for r in &star_rows {
+        if (1..=5).contains(&r.rating_value) {
+            counts[r.rating_value as usize] = r.cnt;
+        }
+    }
+
+    let breakdown: Vec<StarBreakdown> = (1..=5_i32)
+        .rev()
+        .map(|stars| {
+            let cnt = counts[stars as usize];
+            let percent = if total_reviews > 0 {
+                ((cnt as f64 / total_reviews as f64) * 100.0).round() as i32
+            } else {
+                0
+            };
+            StarBreakdown { stars, percent }
+        })
+        .collect();
+
+    let recommend_percent = if total_reviews > 0 {
+        let positive = counts[4] + counts[5];
+        ((positive as f64 / total_reviews as f64) * 100.0).round() as i32
+    } else {
+        0
+    };
+
+    Ok(RatingOverview {
+        average,
+        total_reviews,
+        recommend_percent,
+        breakdown,
+    })
+}
+
+async fn reviews(
+    db: &Database,
+    driver_id: &str,
+    limit: u64,
+    offset: u64,
+) -> Result<Vec<RecentReviewData>, AppError> {
+    let review_rows =
+        RecentReviewRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            REVIEWS_SQL,
+            [driver_id.into(), limit.into(), offset.into()],
+        ))
+        .all(db.conn())
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+
+    Ok(review_rows
+        .into_iter()
+        .map(|row| RecentReviewData {
+            id: row.id,
+            rider_name: mask_rider_name(&row.first_name, &row.last_name),
+            rating: row.rating_value,
+            comment: row.feedback_details,
+            date: row.review_date,
+        })
+        .collect())
 }
 
 impl DriverRatingSummary for Database {
@@ -457,94 +620,64 @@ impl DriverRatingSummary for Database {
         &self,
         driver_id: &str,
     ) -> Result<Option<RatingSummaryData>, AppError> {
-        let driver_exists = driver::Entity::find_by_id(driver_id)
-            .one(self.conn())
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?
-            .is_some();
-
-        if !driver_exists {
+        let Some(stats) = driver_stats_row(self, driver_id).await? else {
             return Ok(None);
-        }
-
-        let stats = driver_stats::Entity::find_by_id(driver_id)
-            .one(self.conn())
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
-
-        let average = stats
-            .as_ref()
-            .and_then(|s| s.total_rating_score)
-            .map(|v| ((v * 10.0).round() / 10.0) as f32)
-            .unwrap_or(0.0);
-
-        let star_rows =
-            StarCountRow::find_by_statement(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                BREAKDOWN_SQL,
-                [driver_id.into()],
-            ))
-            .all(self.conn())
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
-
-        let total_reviews: i64 = star_rows.iter().map(|r| r.cnt).sum();
-
-        let mut counts = [0i64; 6]; // index 1..=5
-        for r in &star_rows {
-            if (1..=5).contains(&r.rating_value) {
-                counts[r.rating_value as usize] = r.cnt;
-            }
-        }
-
-        let breakdown: Vec<StarBreakdown> = (1..=5_i32)
-            .rev()
-            .map(|stars| {
-                let cnt = counts[stars as usize];
-                let percent = if total_reviews > 0 {
-                    ((cnt as f64 / total_reviews as f64) * 100.0).round() as i32
-                } else {
-                    0
-                };
-                StarBreakdown { stars, percent }
-            })
-            .collect();
-
-        let recommend_percent = if total_reviews > 0 {
-            let positive = counts[4] + counts[5];
-            ((positive as f64 / total_reviews as f64) * 100.0).round() as i32
-        } else {
-            0
         };
-
-        let review_rows =
-            RecentReviewRow::find_by_statement(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                RECENT_REVIEWS_SQL,
-                [driver_id.into()],
-            ))
-            .all(self.conn())
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
-
-        let recent_reviews = review_rows
-            .into_iter()
-            .map(|row| RecentReviewData {
-                id: row.id,
-                rider_name: mask_rider_name(&row.first_name, &row.last_name),
-                rating: row.rating_value,
-                comment: row.feedback_details,
-                date: row.review_date,
-            })
-            .collect();
+        let overview = rating_overview(self, driver_id, stats.as_ref()).await?;
+        let recent_reviews =
+            reviews(self, driver_id, SUMMARY_REVIEW_COUNT, 0).await?;
 
         Ok(Some(RatingSummaryData {
-            average,
-            total_reviews,
-            recommend_percent,
-            breakdown,
+            average: overview.average,
+            total_reviews: overview.total_reviews,
+            recommend_percent: overview.recommend_percent,
+            breakdown: overview.breakdown,
             recent_reviews,
         }))
+    }
+
+    async fn get_driver_performance(
+        &self,
+        driver_id: &str,
+    ) -> Result<Option<DriverPerformance>, AppError> {
+        let Some(stats) = driver_stats_row(self, driver_id).await? else {
+            return Ok(None);
+        };
+        let rating = rating_overview(self, driver_id, stats.as_ref()).await?;
+
+        let offers_received = stats.as_ref().map_or(0, |s| s.offers_received);
+        let offers_accepted = stats.as_ref().map_or(0, |s| s.offers_accepted);
+        let accepted_rides_cancelled =
+            stats.as_ref().map_or(0, |s| s.accepted_rides_cancelled);
+
+        Ok(Some(DriverPerformance {
+            acceptance_rate: acceptance_rate(offers_accepted, offers_received)
+                .map(round_to_2_decimal_places),
+            cancellation_rate: cancellation_rate(
+                accepted_rides_cancelled,
+                offers_accepted,
+            )
+            .map(round_to_2_decimal_places),
+            offers_received,
+            offers_accepted,
+            accepted_rides_cancelled,
+            completed_rides: stats.as_ref().map_or(0, |s| s.total_rides),
+            rating,
+        }))
+    }
+
+    async fn get_driver_reviews(
+        &self,
+        driver_id: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<DriverReviewsPage, AppError> {
+        // One more than asked for, to learn whether another page follows.
+        let mut reviews = reviews(self, driver_id, limit + 1, offset).await?;
+        let has_more = reviews.len() as u64 > limit;
+        reviews.truncate(limit as usize);
+
+        Ok(DriverReviewsPage { reviews, has_more })
     }
 }
 

@@ -33,6 +33,13 @@ pub struct Model {
     pub total_valid_activated_rides: Option<i32>,
     pub total_referral_counts: Option<i32>,
     pub total_payout_amount_paid: Option<Decimal>,
+    /// Offers the driver accepted, declined or let time out. An offer the
+    /// rider withdrew first is not counted: the driver never got to answer.
+    pub offers_received: i32,
+    pub offers_accepted: i32,
+    /// Accepted rides the driver then cancelled. Rider and admin
+    /// cancellations are not counted.
+    pub accepted_rides_cancelled: i32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -24,6 +24,7 @@ use crate::{
     schemas::driver_earning,
     types::{DriverId, RideId, VehicleCategory},
 };
+pub mod categories;
 pub mod payment;
 
 #[derive(Debug, Serialize, Deserialize)]

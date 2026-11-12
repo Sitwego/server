@@ -18,7 +18,7 @@ use utils::gen_strings::ulid_string;
 
 use crate::schemas::plans::{BillingType, PlanName, VehicleType};
 use crate::schemas::subscriptions::{AutoPayStatus, SubscriptionPlan};
-use crate::schemas::{ipn, payment_authorizations, plans};
+use crate::schemas::{payment_authorizations, plans};
 use crate::schemas::{ride, subscriptions};
 use crate::types::DriverId;
 
@@ -46,6 +46,12 @@ pub trait SubscriptionsPlans {
         plan_id: &str,
         trial_days: i64,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// The driver's subscription row, if they have one (driver_id is UNIQUE).
+    fn driver_subscription(
+        &self,
+        driver_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<DriverSubscription>>> + Send;
 
     fn get_bs_subscription(
         &self,
@@ -96,11 +102,6 @@ pub trait SubscriptionsPlans {
         amount_due: Decimal,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 
-    fn confirm_payment(
-        &self,
-        chekout_req_id: &str,
-    ) -> impl std::future::Future<Output = Result<Option<ipn::Model>>> + Send;
-
     /// The driver's subscription state, including the promo credits that
     /// explain why `amount_due` is lower than the plan cost alone implies.
     fn get_driver_subscription_status(
@@ -109,20 +110,6 @@ pub trait SubscriptionsPlans {
     ) -> impl std::future::Future<
         Output = Result<Option<SubscriptionStatusResponse>, AppError>,
     > + Send;
-
-    #[allow(clippy::too_many_arguments)]
-    fn create_mpesa_transaction(
-        &self,
-        checkout_request_id: String,
-        merchant_request_id: String,
-        amount: Option<Decimal>,
-        mpesa_receipt_number: Option<String>,
-        transaction_date: i64,
-        phone_number: Option<String>,
-        result_desc: Option<String>,
-        driver_id: String,
-        payment_status: String,
-    ) -> impl std::future::Future<Output = Result<(), AppError>> + Send;
 }
 
 pub struct SubPlanData {
@@ -169,6 +156,38 @@ pub struct SubscriptionStatus {
 pub struct SubscriptionStatusResponse {
     #[serde(flatten)]
     pub status: SubscriptionStatus,
+}
+
+/// Whether a subscription is inside its free trial at `now`. The one
+/// definition both the nightly accrual and ride start use, so a ride can never
+/// be marked free on terms the billing job would not recognise — and the
+/// client never gets a say in it.
+pub fn on_free_trial_at(
+    is_on_free_trial: bool,
+    free_trial_end_date: Option<DateTimeWithTimeZone>,
+    now: DateTimeWithTimeZone,
+) -> bool {
+    is_on_free_trial && free_trial_end_date.is_none_or(|end| end >= now)
+}
+
+/// The columns of a driver's subscription that request handlers need.
+///
+/// Deliberately not `subscriptions::Model`: several columns that model
+/// declares non-optional (`plan_id`, `payment_auth_id`, `is_on_free_trial`,
+/// ...) are nullable in the table, and decoding a row with one NULL would fail
+/// the whole request — here, a driver's ride start or payment.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct DriverSubscription {
+    pub id: String,
+    pub is_on_free_trial: bool,
+    pub free_trial_end_date: Option<DateTimeWithTimeZone>,
+    pub amount_due: Decimal,
+}
+
+impl DriverSubscription {
+    pub fn on_free_trial_at(&self, now: DateTimeWithTimeZone) -> bool {
+        on_free_trial_at(self.is_on_free_trial, self.free_trial_end_date, now)
+    }
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -330,6 +349,23 @@ impl SubscriptionsPlans for Database {
             })
             .await?;
         Ok(plan_id)
+    }
+
+    async fn driver_subscription(
+        &self,
+        driver_id: &str,
+    ) -> Result<Option<DriverSubscription>> {
+        Ok(DriverSubscription::find_by_statement(
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT id, COALESCE(is_on_free_trial, FALSE) AS is_on_free_trial, \
+                 free_trial_end_date, amount_due \
+                 FROM subscriptions WHERE driver_id = $1",
+                [driver_id.into()],
+            ),
+        )
+        .one(self.conn())
+        .await?)
     }
 
     async fn get_bs_subscription(
@@ -606,9 +642,11 @@ impl SubscriptionsPlans for Database {
                     }
 
                     // Skip if on active free trial.
-                    let is_on_free_trial = sub.is_on_free_trial
-                        && sub.free_trial_end_date.is_none_or(|end| end >= now);
-                    if is_on_free_trial {
+                    if on_free_trial_at(
+                        sub.is_on_free_trial,
+                        sub.free_trial_end_date,
+                        now,
+                    ) {
                         info!(
                             "Skipping driver {}, plan {}: on free trial",
                             driver_id, plan_id
@@ -738,57 +776,5 @@ impl SubscriptionsPlans for Database {
         // and there is nothing on this screen to explain. See
         // `queries::wallet` and `GET /driver/wallet/transactions`.
         Ok(Some(SubscriptionStatusResponse { status }))
-    }
-
-    async fn confirm_payment(
-        &self,
-        checkout_req_id: &str,
-    ) -> Result<Option<ipn::Model>> {
-        self.transaction(move |tx| {
-            let id = checkout_req_id.to_string();
-            Box::pin(async move {
-                let payment = ipn::Entity::find()
-                    .filter(ipn::Column::CheckoutRequestId.eq(id))
-                    .one(&*tx)
-                    .await?;
-                Ok(payment)
-            })
-        })
-        .await
-    }
-
-    async fn create_mpesa_transaction(
-        &self,
-        checkout_request_id: String,
-        merchant_request_id: String,
-        amount: Option<Decimal>,
-        mpesa_receipt_number: Option<String>,
-        transaction_date: i64,
-        phone_number: Option<String>,
-        result_desc: Option<String>,
-        driver_id: String,
-        payment_status: String,
-    ) -> Result<(), AppError> {
-        let active_model = ipn::ActiveModel {
-            currency: ActiveValue::Set("KES".to_string()),
-            payment_method: ActiveValue::Set("mpesa".to_string()),
-            id: ActiveValue::Set(ulid_string()),
-            checkout_request_id: ActiveValue::Set(checkout_request_id),
-            merchant_request_id: ActiveValue::Set(merchant_request_id),
-            amount: ActiveValue::Set(amount),
-            mpesa_receipt_number: ActiveValue::Set(mpesa_receipt_number),
-            transaction_date: ActiveValue::Set(transaction_date),
-            phone_number: ActiveValue::Set(phone_number),
-            result_desc: ActiveValue::Set(result_desc),
-            driver_id: ActiveValue::Set(driver_id),
-            payment_status: ActiveValue::Set(payment_status),
-            ..Default::default()
-        };
-        // Box::pin heap-allocates SeaORM's large generic insert future, breaking
-        // the state machine inlining that causes stack overflow on Tokio worker threads.
-        Box::pin(active_model.insert(self.conn()))
-            .await
-            .map_err(|err| AppError::DatabaseError(err.to_string()))?;
-        Ok(())
     }
 }

@@ -19,6 +19,7 @@ use crate::{
     auth_token::Claims,
     queries::{
         bussines::{SubscriptionStatusResponse, SubscriptionsPlans},
+        driver_stats::{acceptance_rate, cancellation_rate},
         drivers::{
             DriverCategorySelection, DriverQueries, DriverVehicleAndCategories,
         },
@@ -119,6 +120,16 @@ pub async fn get_driver_simple_profile(
                 rating: profile.rating.map(round_to_2_decimal_places),
                 total_earnings: profile.total_earnings,
                 total_rides: profile.total_rides,
+                acceptance_rate: acceptance_rate(
+                    profile.offers_accepted.unwrap_or(0),
+                    profile.offers_received.unwrap_or(0),
+                )
+                .map(round_to_2_decimal_places),
+                cancellation_rate: cancellation_rate(
+                    profile.accepted_rides_cancelled.unwrap_or(0),
+                    profile.offers_accepted.unwrap_or(0),
+                )
+                .map(round_to_2_decimal_places),
                 activated: profile.activated,
                 amount_due: profile.amount_due,
                 is_plan_active: profile.is_plan_active,
@@ -341,6 +352,12 @@ pub struct DriverSimpleProfileResponse {
     pub rating: Option<f64>,
     pub total_earnings: Option<f64>,
     pub total_rides: Option<i32>,
+    /// Percentage of received offers the driver accepted; `null` until they
+    /// have received one.
+    pub acceptance_rate: Option<f64>,
+    /// Percentage of accepted rides the driver cancelled; `null` until they
+    /// have accepted one.
+    pub cancellation_rate: Option<f64>,
     pub activated: Option<bool>,
     pub amount_due: Option<Decimal>,
     pub is_plan_active: Option<bool>,

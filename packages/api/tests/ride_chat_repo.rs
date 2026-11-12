@@ -516,9 +516,14 @@ async fn the_repair_sweep_closes_only_conversations_left_behind() {
     let other = seed_driver(&moved.db).await;
     moved.set_status_and_driver("Accepted", &other).await;
 
+    // Chat closes when the rider gets in; a missed start hook is repaired.
+    let started = Ride::new().await;
+    let started_conv = started.open().await;
+    started.set_status_and_driver("Inprogress", &started.driver_id).await;
+
     let healthy = Ride::new().await;
     let healthy_conv = healthy.open().await;
-    healthy.set_status_and_driver("Inprogress", &healthy.driver_id).await;
+    healthy.set_status_and_driver("Arrived", &healthy.driver_id).await;
 
     let repaired = ended.db.chat_close_orphaned().await.unwrap();
     let reason_of = |id: &str| {
@@ -529,6 +534,7 @@ async fn the_repair_sweep_closes_only_conversations_left_behind() {
     };
     assert_eq!(reason_of(&ended_conv.id), Some(CloseReason::RideEnded));
     assert_eq!(reason_of(&moved_conv.id), Some(CloseReason::Reassigned));
+    assert_eq!(reason_of(&started_conv.id), Some(CloseReason::RideEnded));
     assert_eq!(reason_of(&healthy_conv.id), None);
 
     let healthy_now = healthy

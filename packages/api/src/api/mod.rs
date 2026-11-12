@@ -226,7 +226,6 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
                 .put(captain::set_driver_categories)
                 .layer(user_layer.clone()),
         )
-        .route("/test-job", post(bs_plans::test_get_bs_plans)) // TODO:: to be romoved in production
         // .route("/track-driver-on-ride-location/:ride_id", get(track_driver_on_ride_location))
         // Payment endpoints — touch external M-Pesa; treat as expensive to
         // bound both our outbound load AND user-side abuse of expensive paths.
@@ -279,6 +278,14 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             get(rating::get_rating_summary).layer(user_layer.clone()),
         )
         .route(
+            "/driver/performance",
+            get(rating::get_driver_performance).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/reviews",
+            get(rating::get_driver_reviews).layer(user_layer.clone()),
+        )
+        .route(
             "/api/customer/profile",
             get(customer::get_customer_profile)
                 .patch(customer::patch_customer_profile)
@@ -300,6 +307,16 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/api/customer/link-google",
             axum::routing::put(customer::link_google).layer(user_layer.clone()),
+        )
+        // The caller's current ride, for apps that lost track of it.
+        .route(
+            "/api/rides/active",
+            get(rides::get_active_ride).layer(user_layer.clone()),
+        )
+        // How a ride stands or ended, for an app that missed events.
+        .route(
+            "/api/rides/{ride_id}/status",
+            get(rides::get_ride_status).layer(user_layer.clone()),
         )
         .route(
             "/api/rides/{ride_id}/fare",

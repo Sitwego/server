@@ -6,12 +6,12 @@
 //!    Protection Act. Conversations closed more than `CHAT_RETENTION_DAYS`
 //!    (default 90) ago are deleted, messages included.
 //!
-//! 2. **Repair.** The ride handlers close a ride's conversation when the ride
-//!    ends or changes driver, but those side effects run after the status
-//!    write and are best-effort. A conversation left open past its ride would
-//!    let the two people keep writing, so the sweep closes any open
-//!    conversation whose ride is no longer on a trip (`ride_ended`) or is held
-//!    by another driver (`reassigned`), and tells live sessions. A non-zero
+//! 2. **Repair.** The ride handlers close a ride's conversation when the trip
+//!    starts, the ride ends or it changes driver, but those side effects run
+//!    after the status write and are best-effort. A conversation left open
+//!    past pickup would let the two people keep writing, so the sweep closes
+//!    any open conversation whose ride is past pickup (`ride_ended`) or is
+//!    held by another driver (`reassigned`), and tells live sessions. A non-zero
 //!    count is logged at warn: it means a hook was missed and is worth finding.
 
 use std::sync::Arc;

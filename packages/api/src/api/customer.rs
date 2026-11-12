@@ -15,6 +15,7 @@ use utils::hashing_algo::extract_contact_info;
 use crate::APIContext;
 use crate::api_responses::responces::Response;
 use crate::auth_token::Claims;
+use crate::firebase_auth::verify_rider_phone;
 use crate::queries::customer::{
     get_customer_profile::{GetRiderProfile, RiderProfile},
     get_ride_detail::{GetRideDetail, RideDetail},
@@ -25,12 +26,17 @@ use crate::queries::customer::{
         UpdateCustomerProfile, UpdateRiderProfileInput, UpsertCustomerAddress,
     },
 };
+use crate::queries::device_identity::EnforcementMode;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct CustomerLogin {
     pub phone_number: String,
     pub device_id: String,
     pub password: Option<String>,
+    /// The Firebase ID token the app received for verifying this phone's SMS
+    /// code. Absent from app builds that predate the check.
+    #[serde(default)]
+    pub firebase_id_token: Option<String>,
 }
 // /// Handles customer login by validating phone_number i.e 0700000000 and device_id.
 /// If password is provided, it will be used for authentication.
@@ -42,6 +48,35 @@ pub async fn login_customer(
     Extension(state): Extension<Arc<APIContext>>,
     Json(body): Json<CustomerLogin>,
 ) -> Result<Response<LoginResponse>, AppError> {
+    // Proof of the phone number, checked before the account lookup so an
+    // enforced refusal reveals nothing about whether the number is registered.
+    let mode =
+        EnforcementMode::from_config(&state.config.rider_login_proof_mode);
+    if mode != EnforcementMode::Off {
+        match verify_rider_phone(
+            body.firebase_id_token.as_deref(),
+            &state.config.firebase_project_id,
+            &body.phone_number,
+        )
+        .await
+        {
+            Ok(()) => info!(tag = "rider_login_proven"),
+            Err(err) => {
+                let enforced = mode == EnforcementMode::Enforce;
+                tracing::warn!(
+                    tag = "rider_login_without_proof",
+                    reason = err.reason(),
+                    enforced,
+                );
+                if enforced {
+                    return Err(AppError::Unauthorized(
+                        "Phone verification required".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
     let customer_opt = state
         .db
         .login_customer(

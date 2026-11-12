@@ -8,6 +8,7 @@ pub mod config;
 pub mod db;
 pub mod dispatch;
 pub mod email;
+pub mod firebase_auth;
 pub mod helper;
 pub mod jobs;
 pub mod middleware;

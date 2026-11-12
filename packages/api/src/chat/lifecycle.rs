@@ -2,7 +2,10 @@
 //!
 //! - A driver accepting a ride opens its conversation. If another driver's
 //!   conversation was open, that one closes as `reassigned`.
-//! - The ride completing or being cancelled closes it as `ride_ended`.
+//! - The trip starting closes it as `ride_ended`: chat is for the pickup, and
+//!   an open channel with the rider in the car only invites distraction.
+//! - The ride completing or being cancelled closes it the same way (when it
+//!   never started, or the start hook was missed).
 //!
 //! Every function here is idempotent (ride transitions are retried by the
 //! apps) and best-effort: it runs after the ride's own status write, which is
@@ -30,6 +33,11 @@ pub async fn ride_accepted(
 ) {
     let chat = Chat::live(ctx);
     chat.ride_accepted(ride_id, driver_id, rider_id).await;
+}
+
+/// The rider is on board: chat is over.
+pub async fn trip_started(ctx: &APIContext, ride_id: &str) {
+    Chat::live(ctx).trip_started(ride_id).await;
 }
 
 /// The ride completed or was cancelled.
@@ -101,7 +109,15 @@ impl<'a> Chat<'a> {
         }
     }
 
+    pub async fn trip_started(&self, ride_id: &str) {
+        self.close(ride_id, "Conversation closed: trip started").await;
+    }
+
     pub async fn ride_ended(&self, ride_id: &str) {
+        self.close(ride_id, "Conversation closed: ride ended").await;
+    }
+
+    async fn close(&self, ride_id: &str, why: &str) {
         match self.db.chat_close_for_ride(ride_id, CloseReason::RideEnded).await
         {
             Ok(Some(conv)) => {
@@ -109,7 +125,7 @@ impl<'a> Chat<'a> {
                     tag = "chat_lifecycle",
                     conversation_id = %conv.id,
                     ride_id,
-                    "Conversation closed: ride ended"
+                    "{why}"
                 );
                 self.announce_closed(&conv, CloseReason::RideEnded).await;
             }

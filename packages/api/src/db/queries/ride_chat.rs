@@ -237,8 +237,8 @@ pub trait RideChatQueries {
     ) -> impl Future<Output = Result<u64, AppError>> + Send;
 
     /// Repair: closes every open conversation that a missed lifecycle hook
-    /// left behind. Rides no longer on a trip close as `ride_ended`; rides now
-    /// held by a different driver close as `reassigned`. Returns the
+    /// left behind. Rides past pickup close as `ride_ended`; rides now held
+    /// by a different driver close as `reassigned`. Returns the
     /// conversations it closed, for the caller to publish `closed` on.
     fn chat_close_orphaned(
         &self,
@@ -441,13 +441,17 @@ impl RideChatQueries for Database {
     async fn chat_close_orphaned(
         &self,
     ) -> Result<Vec<ConversationRow>, AppError> {
-        // Built from the enum so the list cannot drift from the code that
-        // decides what "on a trip" means.
-        let on_trip = RideRequestStatus::ON_TRIP
-            .iter()
-            .map(|s| format!("'{s}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // Built from the enum so the lists cannot drift from the code that
+        // decides what "on a trip" and "before pickup" mean.
+        let list = |statuses: &[RideRequestStatus]| {
+            statuses
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let on_trip = list(&RideRequestStatus::ON_TRIP);
+        let before_pickup = list(&RideRequestStatus::BEFORE_PICKUP);
         let returning = CONVERSATION_COLUMNS
             .split(", ")
             .map(|c| format!("c.{}", c.trim()))
@@ -458,11 +462,12 @@ impl RideChatQueries for Database {
                 "UPDATE ride_conversations c \
                  SET closed_at = NOW(), \
                      close_reason = CASE \
-                         WHEN r.request_status::text IN ({on_trip}) \
+                         WHEN r.driver_id <> c.driver_id \
+                          AND r.request_status::text IN ({on_trip}) \
                          THEN 'reassigned' ELSE 'ride_ended' END \
                  FROM ride_requests r \
                  WHERE r.id = c.ride_id AND c.closed_at IS NULL \
-                   AND (r.request_status::text NOT IN ({on_trip}) \
+                   AND (r.request_status::text NOT IN ({before_pickup}) \
                         OR r.driver_id <> c.driver_id) \
                  RETURNING {returning}"
             ),

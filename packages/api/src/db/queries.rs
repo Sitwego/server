@@ -26,5 +26,6 @@ pub mod ride_chat;
 pub mod ride_fare;
 pub mod safety;
 pub mod session_revocation;
+pub mod stk_collection;
 pub mod wallet;
 pub mod work_eligibility;

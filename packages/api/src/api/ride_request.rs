@@ -169,6 +169,21 @@ impl DispatchApiManager {
         }
     }
 
+    /// The rider who owns a dispatch that is still running.
+    pub fn rider_of(&self, ride_req_id: &str) -> Option<String> {
+        self.requests
+            .get(ride_req_id)
+            .map(|state| state.metadata.rider_id.clone())
+    }
+
+    /// The request a rider's dispatch is still searching for, if any.
+    pub fn search_of_rider(&self, rider_id: &str) -> Option<String> {
+        self.requests
+            .iter()
+            .find(|entry| entry.value().metadata.rider_id == rider_id)
+            .map(|entry| entry.key().clone())
+    }
+
     /// Cleanup completed request
     pub fn cleanup_request(&self, ride_req_id: &str) {
         self.requests.remove(ride_req_id);
@@ -298,5 +313,28 @@ impl DispatcherQueue {
                 tracing::warn!("Dispatcher queue worker shutting down");
             });
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DispatchApiManager;
+
+    #[test]
+    fn a_running_search_is_found_by_its_rider_until_it_ends() {
+        let manager = DispatchApiManager::new();
+        let _rx = manager
+            .register_ride_request("ride-1".into(), "rider-1".into())
+            .unwrap();
+
+        assert_eq!(
+            manager.search_of_rider("rider-1").as_deref(),
+            Some("ride-1")
+        );
+        assert_eq!(manager.rider_of("ride-1").as_deref(), Some("rider-1"));
+        assert_eq!(manager.search_of_rider("rider-2"), None);
+
+        manager.cleanup_request("ride-1");
+        assert_eq!(manager.search_of_rider("rider-1"), None);
     }
 }

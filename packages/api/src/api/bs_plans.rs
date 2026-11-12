@@ -15,12 +15,19 @@ use utils::gen_strings::ulid_string;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct InputBody {}
+/// Both fields are ignored and kept only so current app builds still parse.
+/// A client that chose them could start itself a free trial, or point the
+/// upsert at another driver's subscription row and change that driver's plan.
+/// Trials are granted by admin activation (`start_driver_trial`).
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct QueryData {
+    #[serde(default)]
     sub_id: Option<String>,
+    #[serde(default)]
     ontrial: bool,
 }
 
+/// `POST /create-subscriptions-plan/{plan_id}` — the driver switches plan.
 pub async fn create_bs_plan(
     _headers: HeaderMap,
     Extension(ctx): Extension<Arc<APIContext>>,
@@ -29,54 +36,40 @@ pub async fn create_bs_plan(
     Path(plan_id): Path<String>,
     Json(_input_body): Json<InputBody>,
 ) -> Result<StatusCode, AppError> {
-    let id = if let Some(id) = q.sub_id {
-        id
-    } else {
-        ulid_string()
-    };
-
-    let _ = ctx
+    let own_id = ctx
         .db
+        .driver_subscription(&driver_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .map(|sub| sub.id);
+    if q.ontrial
+        || q.sub_id.as_ref().is_some_and(|id| Some(id) != own_id.as_ref())
+    {
+        tracing::warn!(
+            tag = "create_plan_client_fields_ignored",
+            driver_id = %driver_id,
+            ontrial = q.ontrial,
+            client_sub_id = ?q.sub_id,
+            "Ignored a client-chosen trial or subscription id"
+        );
+    }
+    let now = chrono::Utc::now();
+
+    ctx.db
         .create_bs_subscription(
             SubscriptionsData {
                 driver_id: DriverId(driver_id.to_owned()),
                 plan_id,
-                free_trial_end_date: if q.ontrial {
-                    // Some(OffsetDateTime::now_utc() + time::Duration::days(14))
-                    Some(
-                        (chrono::Utc::now() + chrono::Duration::days(14))
-                            .into(),
-                    )
-                } else {
-                    None
-                },
+                free_trial_end_date: None,
                 auto_pay_status:
                     crate::schemas::subscriptions::AutoPayStatus::NotSet,
-                is_on_free_trial: q.ontrial,
-                // plan_end_date anchors the active billing window: the billing
-                // job (update_due_amount) only charges subs whose window has
-                // not yet elapsed. Keep it Some(_) in both branches so the
-                // window is always well-defined — a NULL end-date would leave
-                // a sub eligible indefinitely if `is_on_free_trial` ever
-                // drifted out of sync with `free_trial_end_date`.
-                //
-                // On trial: align with free_trial_end_date (14 days). When the
-                //   trial ends, renewal logic should extend this by one
-                //   billing cycle.
-                // Otherwise: one standard 7-day billing cycle (matches
-                //   reset_subscription in db/queries/bussines.rs).
-                plan_end_date: Some(
-                    if q.ontrial {
-                        chrono::Utc::now() + chrono::Duration::days(14)
-                    } else {
-                        chrono::Utc::now() + chrono::Duration::days(7)
-                    }
-                    .into(),
-                ),
-                //set plan_start_date to now
-                plan_start_date: (chrono::Utc::now()).into(),
+                is_on_free_trial: false,
+                // One standard 7-day billing cycle, matching what
+                // `reset_subscription` sets after a payment.
+                plan_end_date: Some((now + chrono::Duration::days(7)).into()),
+                plan_start_date: now.into(),
             },
-            id,
+            own_id.unwrap_or_else(ulid_string),
         )
         .await
         .map_err(|err| AppError::InternalError(err.to_string()))?;
@@ -99,14 +92,4 @@ pub async fn get_bs_subscription(
     } else {
         Err(AppError::NotFound("Subscription not found".to_string()))
     }
-}
-
-pub async fn test_get_bs_plans(
-    Extension(ctx): Extension<Arc<APIContext>>,
-) -> Result<StatusCode, AppError> {
-    ctx.db
-        .update_due_amount()
-        .await
-        .map_err(|err| AppError::InternalError(err.to_string()))?;
-    Ok(StatusCode::OK)
 }

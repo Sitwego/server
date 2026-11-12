@@ -174,6 +174,28 @@ pub struct Config {
     /// withdrawal as delivered. Empty disables the callback routes entirely.
     #[serde(default)]
     pub mpesa_b2c_callback_token: String,
+    /// Unguessable path segment on the STK collection callback
+    /// (`/mpesa/callback/{token}`). Same reasoning as the B2C token: a forged
+    /// success callback would clear a driver's subscription debt for nothing.
+    /// Empty refuses to send prompts at all rather than send them unprotected.
+    #[serde(default)]
+    pub mpesa_stk_callback_token: String,
+    /// The rider app's Firebase project (`project_id` in its
+    /// google-services.json). Rider ID tokens must be issued for it.
+    #[serde(default)]
+    pub firebase_project_id: String,
+    /// Whether `/login-customer` demands a Firebase ID token proving the
+    /// phone number: `off`, `shadow` (verify and log, never refuse — the
+    /// default, for while app builds without the token are still in use) or
+    /// `enforce`. Unrecognised values fall back to `shadow`.
+    #[serde(default)]
+    pub rider_login_proof_mode: String,
+    /// Ceiling, in whole KES, on each driver-entered surcharge other than the
+    /// waiting charge (`toll`, `extra_dx`, `fuel_surcharge` — the driver app
+    /// currently always sends 0 for these), and on the waiting charge when
+    /// the server has no record of the driver's arrival to time it from.
+    #[serde(default = "default_max_surcharge_kes")]
+    pub max_surcharge_kes: i32,
     /// How long a payout may sit unresolved before the reconciliation job
     /// queries M-Pesa for its real outcome.
     #[serde(default = "default_payout_stale_minutes")]
@@ -219,6 +241,12 @@ pub struct Config {
     /// Oldest customer-app version that can chat; empty as above.
     #[serde(default)]
     pub chat_min_version_customer: String,
+    /// Oldest driver-app version that understands `RIDE_REQUEST_CANCELLED`.
+    /// Empty (the default) sends it to nobody: older builds show any
+    /// notification as an offer, so the notice must be switched on only once
+    /// the build that handles it is live.
+    #[serde(default)]
+    pub ride_cancel_notice_min_version_captain: String,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -319,6 +347,10 @@ fn default_payout_daily_cap_kes() -> i64 {
 /// slow result callback before we go asking.
 fn default_payout_stale_minutes() -> i64 {
     10
+}
+
+fn default_max_surcharge_kes() -> i32 {
+    500
 }
 
 impl Config {

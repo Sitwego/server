@@ -21,7 +21,7 @@ use redis_store::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, pin::Pin, sync::Arc};
 use time::OffsetDateTime;
-// use tokio::time::Duration;
+use tokio::time::Duration;
 use tracing::{error_span, info, info_span, warn_span};
 use utils::{
     Result, convert_seconds,
@@ -51,7 +51,8 @@ use crate::{
         },
     },
     dispatch::state_machine::{
-        DispatchEvent, DriverResponse, RideSearchResult, find_nearest_driver,
+        AcceptOutcome, AcceptReply, DispatchEvent, DriverResponse,
+        RideSearchResult, find_nearest_driver,
         transform_ride_request_location_data,
     },
     promotions::{
@@ -60,10 +61,12 @@ use crate::{
         rules::{RejectionReason, normalize_code},
     },
     queries::{
+        bussines::SubscriptionsPlans,
         customer::get_customer_profile::GetRiderProfile,
         driver_stats::DriverStatsQueries,
         drivers::DriverQueries,
         get_fair_estimates::{FareEstimate, GetFairEstimates},
+        online_tracking::OnlineTrackingQueries,
         promotions::{
             PromotionQueries, ReservationOutcome, ReservationRequest,
             rider_identity_anchors,
@@ -138,6 +141,20 @@ pub async fn update_location_coordinates(
                 .collect()
         })
         .unwrap_or_default();
+    let assigned =
+        crate::api::driver::categories::assigned_categories(&ctx, &driver_id.0)
+            .await;
+    let (categories, permit) =
+        crate::api::driver::categories::permit(categories, &assigned);
+    if permit == crate::api::driver::categories::Permit::Corrected {
+        tracing::warn!(
+            tag = "driver_category_corrected",
+            driver_id = %driver_id.0,
+            claimed = ?headers.get("vc"),
+            ?categories,
+            "Driver claimed vehicle categories they are not assigned"
+        );
+    }
 
     if categories.is_empty() {
         return Err(AppError::NotFound(
@@ -253,6 +270,48 @@ pub struct FareComponent {
 }
 
 /// Rejects any surcharge key not in `ALLOWED_SURCHARGES`.
+/// The driver app's waiting rule (`TimerComponent.tsx`): the first five
+/// minutes at the pickup are free, then KES 10 for each further minute.
+const FREE_WAITING_SECS: i64 = 5 * 60;
+const WAITING_KES_PER_MINUTE: i32 = 10;
+/// Allowance for the server recording the arrival a little after the driver
+/// tapped it, so an honest charge is never trimmed.
+const WAITING_SLACK_SECS: i64 = 60;
+
+/// The most a driver may charge for waiting, `waited_secs` after the server
+/// recorded their arrival.
+fn waiting_charge_allowance(waited_secs: i64) -> i32 {
+    let billable =
+        (waited_secs + WAITING_SLACK_SECS - FREE_WAITING_SECS).max(0);
+    let minutes = (billable + 59) / 60;
+    i32::try_from(minutes)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(WAITING_KES_PER_MINUTE)
+}
+
+/// Clamps each surcharge into `0..=cap` — `waiting_cap` for the waiting
+/// charge, `other_cap` for the rest — and reports whether any value moved.
+/// Clamped rather than refused: the rider is already in the car, and a ride
+/// that will not start is worse than a trimmed surcharge.
+fn bound_surcharges(
+    surcharges: &mut BTreeMap<String, i32>,
+    waiting_cap: i32,
+    other_cap: i32,
+) -> bool {
+    let mut clamped = false;
+    for (key, value) in surcharges.iter_mut() {
+        let cap = if key == "waiting_charge" {
+            waiting_cap
+        } else {
+            other_cap
+        };
+        let bounded = (*value).clamp(0, cap.max(0));
+        clamped |= bounded != *value;
+        *value = bounded;
+    }
+    clamped
+}
+
 fn validate_surcharge_keys(
     surcharges: &BTreeMap<String, i32>,
 ) -> Result<(), AppError> {
@@ -276,8 +335,10 @@ pub struct CreateRideRequest {
 pub async fn create_ride(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(client_id): Extension<String>,
-    Path(is_ride_on_free_trial): Path<bool>,
-    Json(body): Json<CreateRideRequest>,
+    // Ignored: whether a ride is billable is the server's call. Kept in the
+    // route so app builds that send it keep working.
+    Path(client_free_trial): Path<bool>,
+    Json(mut body): Json<CreateRideRequest>,
 ) -> Result<StatusCode, AppError> {
     let ride_info =
         get_ride_info(&ctx.redis, DriverId(client_id.to_owned())).await;
@@ -296,9 +357,69 @@ pub async fn create_ride(
         if let Some(otp) = ride_request.otp
             && body.start_otp != otp
         {
-            return Err(AppError::InternalError(
+            // The driver typed the wrong code: their mistake, not ours, so
+            // a 400 the app can show rather than a 500.
+            tracing::info!(
+                tag = "create_ride_wrong_otp",
+                status = 400,
+                ride_id = %ride_info.ride_id.0,
+                driver_id = %client_id,
+            );
+            return Err(AppError::ValidationError(
                 "Invalid OTP provided".to_string(),
             ));
+        }
+
+        let is_ride_on_free_trial = ctx
+            .db
+            .driver_subscription(&client_id)
+            .await
+            .map_err(|err| AppError::InternalError(err.to_string()))?
+            .is_some_and(|sub| sub.on_free_trial_at(Utc::now().into()));
+        if client_free_trial != is_ride_on_free_trial {
+            tracing::warn!(
+                tag = "create_ride_trial_flag_ignored",
+                driver_id = %client_id,
+                client_free_trial,
+                is_ride_on_free_trial,
+                "Client's free-trial flag disagrees with the subscription"
+            );
+        }
+
+        if let Some(fc) = body.fare_component.as_mut() {
+            validate_surcharge_keys(&fc.surcharges)?;
+            let arrived = ctx
+                .db
+                .tracking_arrived_at(&client_id, &ride_info.ride_id.0)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(
+                        tag = "create_ride_arrival_lookup_failed",
+                        ride_id = %ride_info.ride_id.0,
+                        "{err:?}"
+                    );
+                    None
+                });
+            let waiting_cap = arrived
+                .map_or(ctx.config.max_surcharge_kes, |t| {
+                    waiting_charge_allowance((Utc::now() - t).num_seconds())
+                });
+            let requested = fc.surcharges.clone();
+            if bound_surcharges(
+                &mut fc.surcharges,
+                waiting_cap,
+                ctx.config.max_surcharge_kes,
+            ) {
+                tracing::warn!(
+                    tag = "create_ride_surcharge_clamped",
+                    ride_id = %ride_info.ride_id.0,
+                    driver_id = %client_id,
+                    ?requested,
+                    bounded = ?fc.surcharges,
+                    arrival_recorded = arrived.is_some(),
+                    "Driver surcharges exceeded what the server allows"
+                );
+            }
         }
 
         let estimated_fare = ride_request.fare.to_f64().unwrap_or(0.0);
@@ -391,6 +512,7 @@ pub async fn create_ride(
             Activity::OnTrip,
         )
         .await;
+        crate::chat::lifecycle::trip_started(&ctx, &ride_info.ride_id.0).await;
 
         ctx.db
             .start_ride(
@@ -419,8 +541,6 @@ pub async fn create_ride(
         );
         let (mut fare_components_json, base_total) =
             if let Some(fc) = body.fare_component {
-                validate_surcharge_keys(&fc.surcharges)?;
-
                 let estimated_fare = ride_request.fare;
                 let surcharge_total = rust_decimal::Decimal::from(
                     fc.surcharges.values().sum::<i32>(),
@@ -711,13 +831,64 @@ pub async fn send_ride_request(
     };
 
     let stops = validate_stops(data.stops)?;
+
+    // The fare, distance and duration are the server's, priced from the
+    // route it cached for this search — never the client's numbers, which
+    // the rider could set to anything (and which a percentage promotion then
+    // discounts against). An honest app sends exactly these values.
+    let ride: RideSearchResult = ctx
+        .redis
+        .get_key(&ride_path_key_id(&q.q))
+        .await
+        .map_err(|er| AppError::InternalError(er.to_string()))?;
+    let Some((_, dx, dr, _, _)) = ride.as_ref() else {
+        return Err(AppError::ValidationError(
+            "This fare estimate has expired; please search again".to_string(),
+        ));
+    };
+    let (dx, dr) = (*dx, *dr);
+    let category = data
+        .vehicle_type
+        .as_deref()
+        .and_then(<[VehicleCategory]>::first)
+        .copied()
+        .ok_or_else(|| {
+            AppError::ValidationError("vehicle_type is required".to_string())
+        })?;
+    let estimate = ctx
+        .db
+        .get_fair_estimate(
+            &[category],
+            dx as f32,
+            0,
+            false,
+            seconds_to_minutes(dr) as i32,
+        )
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            AppError::ValidationError(format!("{category} is not offered"))
+        })?;
+    let fare = round_to_nearest_ten(estimate.final_fare as f64) as i32;
+    if round_to_nearest_ten(data.fare as f64) as i32 != fare {
+        tracing::warn!(
+            tag = "send_ride_request_fare_overridden",
+            ride_req_id = %q.q,
+            client_fare = data.fare,
+            fare,
+            "Client fare differs from the server estimate; using the estimate"
+        );
+    }
+
     let mut request = RequestDriver {
         from: data.from,
         to: data.to,
         stops,
-        fare: round_to_nearest_ten(data.fare as f64) as i32,
-        dx: data.dx,
-        duration: data.duration,
+        fare,
+        dx,
+        duration: convert_seconds(dr).0 as i32,
         vehicle_type: data.vehicle_type,
         radius: data.radius,
         rider_profile: rider_data_info,
@@ -740,11 +911,19 @@ pub async fn send_ride_request(
             AppError::LockContention
         })?;
 
-    let ride: RideSearchResult = ctx
-        .redis
-        .get_key(&ride_path_key_id(&q.q))
-        .await
-        .map_err(|er| AppError::InternalError(er.to_string()))?;
+    // A rider who abandoned a search can search again under the same id, and an
+    // offer won't overwrite a closed row. Registering first means the earlier
+    // dispatch has finished, so it can't close this one.
+    if let Err(err) =
+        ctx.db.reopen_cancelled_search(&RideId(q.q.clone()), &client_id).await
+    {
+        tracing::error!(
+            tag = "send_ride_request",
+            ride_req_id = %ride_req_id,
+            error = ?err,
+            "Failed to reopen a cancelled search"
+        );
+    }
 
     // Reserve the discount here — after the request is registered (so the id
     // is ours) and before dispatch is enqueued. A promotion that cannot be
@@ -1043,6 +1222,25 @@ async fn reserve_booking_promotion(
     }
 }
 
+/// One line per cancel answer, so a cancel/accept race can be checked from
+/// the API log alone. The HTTP trace layer only logs 5xx.
+fn log_cancel_outcome(
+    route: &'static str,
+    ride_id: &RideId,
+    caller: &str,
+    status: u16,
+    why: &'static str,
+) {
+    tracing::info!(
+        tag = "ride_cancel_outcome",
+        route,
+        ride_id = %ride_id.0,
+        caller = %caller,
+        status,
+        why,
+    );
+}
+
 pub async fn rider_cancel_ride_request(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(client_id): Extension<String>,
@@ -1055,10 +1253,74 @@ pub async fn rider_cancel_ride_request(
         "Rider is cancelling dispatch request"
     );
 
-    // The rider abandoned the search before any driver accepted, so nothing
-    // downstream will ever settle this booking's discount. Release it here
-    // rather than making the campaign wait out the reaper's TTL. Idempotent,
-    // so a retried cancel cannot double-refund.
+    // Before the first offer there is no row yet, so ownership comes from the
+    // running dispatch.
+    let row = ctx
+        .db
+        .get_ride_request_by_id(&ride_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+    let owner = ctx
+        .dispatch_api_manager
+        .rider_of(&ride_id.0)
+        .or_else(|| row.as_ref().map(|r| r.customer_id.clone()));
+    let Some(owner) = owner else {
+        log_cancel_outcome(
+            "rider_cancel_ride_request",
+            &ride_id,
+            &client_id,
+            200,
+            "no running search or ride row",
+        );
+        return Ok(StatusCode::OK);
+    };
+    if owner != client_id {
+        log_cancel_outcome(
+            "rider_cancel_ride_request",
+            &ride_id,
+            &client_id,
+            403,
+            "not this rider's request",
+        );
+        // 403, not 401: the app must be able to tell this apart from an
+        // expired login, which the auth layer answers with 401.
+        return Err(AppError::Forbidden(
+            "Not the rider on this request".to_string(),
+        ));
+    }
+
+    // This write is what the race with a driver's accept turns on. If it finds
+    // the request already claimed, the rider must hear that: answering OK would
+    // leave them believing they cancelled a ride a driver is now driving to.
+    let closed = ctx
+        .db
+        .cancel_search_request(&ride_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+    if !closed
+        && let Some(status) = ctx
+            .db
+            .get_ride_request_by_id(&ride_id)
+            .await
+            .map_err(|err| AppError::InternalError(err.to_string()))?
+            .map(|r| r.request_status)
+        && status != RideRequestStatus::Canceled
+    {
+        log_cancel_outcome(
+            "rider_cancel_ride_request",
+            &ride_id,
+            &client_id,
+            409,
+            "a driver accepted first",
+        );
+        return Err(AppError::Conflict(
+            "A driver has already accepted this ride".to_string(),
+        ));
+    }
+
+    // Nothing downstream will ever settle this booking's discount. Release it
+    // here rather than making the campaign wait out the reaper's TTL.
+    // Idempotent, so a retried cancel cannot double-refund.
     if ctx.config.promotions_enabled
         && let Err(err) = ctx
             .db
@@ -1073,31 +1335,30 @@ pub async fn rider_cancel_ride_request(
         );
     }
 
-    match ctx
+    // No channel just means dispatch already ended, and the row is settled.
+    if let Err(e) = ctx
         .dispatch_api_manager
         .send_driver_response(&ride_id.0, DispatchEvent::CancelRequest)
     {
-        Ok(_) => {
-            tracing::info!(
-                tag = "rider_cancel_ride_request",
-                rider_id = %client_id,
-                ride_id = %ride_id.0,
-                "Cancel signal delivered to dispatcher"
-            );
-            Ok(StatusCode::OK)
-        }
-        Err(e) => {
-            tracing::warn!(
-                tag = "rider_cancel_ride_request",
-                rider_id = %client_id,
-                ride_id = %ride_id.0,
-                error = %e,
-                "Cancel signal failed — dispatch may have already completed"
-            );
-            // Dispatch already finished (accepted, timed out, or no drivers) — treat as OK
-            Ok(StatusCode::OK)
-        }
+        tracing::info!(
+            tag = "rider_cancel_ride_request",
+            ride_id = %ride_id.0,
+            error = %e,
+            "No running dispatch to signal"
+        );
     }
+    log_cancel_outcome(
+        "rider_cancel_ride_request",
+        &ride_id,
+        &client_id,
+        200,
+        if closed {
+            "search cancelled"
+        } else {
+            "already cancelled"
+        },
+    );
+    Ok(StatusCode::OK)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1521,17 +1782,22 @@ pub async fn cancel_ride(
         return Err(AppError::NotFound("Ride request not found".to_string()));
     };
 
-    // Only a participant of this ride (or an admin) may cancel it, and the
-    // claimed account type must belong to the authenticated caller — a
-    // driver can't cancel as the rider, nor either of them someone else's
-    // ride.
     let is_participant = match by.account_type {
         AccountType::Customer => ride_request.customer_id == id,
         AccountType::Driver => ride_request.driver_id == id,
         AccountType::Admin => true,
     };
+    // 403, not 401: the apps treat 401 as an expired login and retry after
+    // signing in again, which can't help here.
     if !is_participant {
-        return Err(AppError::Unauthorized(
+        log_cancel_outcome(
+            "cancel_ride",
+            &ride_id,
+            &id,
+            403,
+            "not a participant",
+        );
+        return Err(AppError::Forbidden(
             "Not a participant of this ride".to_string(),
         ));
     }
@@ -1540,8 +1806,24 @@ pub async fn cancel_ride(
     // `retry: 3`), so a repeat of an already-applied cancel must succeed
     // quietly instead of surfacing an error for a ride that IS cancelled.
     match ride_request.request_status {
-        RideRequestStatus::Canceled => return Ok(StatusCode::OK),
+        RideRequestStatus::Canceled => {
+            log_cancel_outcome(
+                "cancel_ride",
+                &ride_id,
+                &id,
+                200,
+                "already cancelled",
+            );
+            return Ok(StatusCode::OK);
+        }
         RideRequestStatus::Completed => {
+            log_cancel_outcome(
+                "cancel_ride",
+                &ride_id,
+                &id,
+                410,
+                "ride completed",
+            );
             return Err(AppError::Gone("Ride already completed".to_string()));
         }
         _ => {}
@@ -1560,13 +1842,27 @@ pub async fn cancel_ride(
         .await
         .map_err(|err| AppError::InternalError(err.to_string()))?;
     if !cancelled {
+        log_cancel_outcome(
+            "cancel_ride",
+            &ride_id,
+            &id,
+            410,
+            "closed by another request first",
+        );
         return Err(AppError::Gone(
             "Ride already canceled or completed".to_string(),
         ));
     }
+    log_cancel_outcome("cancel_ride", &ride_id, &id, 200, "ride cancelled");
 
     // From here the cancellation is durable — the remaining steps are
     // best-effort and must not fail the request.
+
+    // The row alone doesn't stop a dispatch that is still running, which would
+    // go on to offer this ride to the next driver. No channel means it ended.
+    let _ = ctx
+        .dispatch_api_manager
+        .send_driver_response(&ride_id.0, DispatchEvent::CancelRequest);
 
     // Return any reserved discount to its campaign. Attributing the release to
     // the side that cancelled keeps the campaign report honest about why
@@ -1636,6 +1932,24 @@ pub async fn cancel_ride(
         .await;
     }
     crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
+
+    // Tell the other side. Before acceptance there is nobody to tell here:
+    // the rider has no driver yet, and dispatch tells the driver holding the
+    // offer when it handles the cancel above.
+    if RideRequestStatus::ON_TRIP.contains(&ride_request.request_status) {
+        for push in crate::notif::ride_cancel::ride_cancelled(
+            &ride_id.0,
+            &ride_request.driver_id,
+            &ride_request.customer_id,
+            by.account_type.clone(),
+        ) {
+            crate::notif::ride_cancel::send(
+                ctx.db.clone(),
+                ctx.notif.clone(),
+                push,
+            );
+        }
+    }
 
     let ride_cancel_event = RideCanceledEvent {
         event_id: ulid_string(),
@@ -1716,18 +2030,74 @@ pub async fn accept_ride_request(
         return Err(AppError::Forbidden(block.message().to_string()));
     }
 
+    // `vc` prices the pickup leg and is carried into the trip, so it must be
+    // a category this driver's vehicle is assigned.
+    let assigned =
+        crate::api::driver::categories::assigned_categories(&ctx, &driver_id)
+            .await;
+    if !assigned.is_empty() && !assigned.contains(&vc) {
+        tracing::warn!(
+            tag = "accept_unassigned_category",
+            driver_id = %driver_id,
+            ride_id = %ride_id.0,
+            claimed = %vc,
+            "Driver accepted under a category they are not assigned"
+        );
+        return Err(AppError::Forbidden(
+            "Vehicle category not assigned to this driver".to_string(),
+        ));
+    }
+
+    // Mobile clients drop connections, and that drops this handler's future.
+    // Once the dispatcher may have committed the accept, the rest has to run to
+    // the end regardless, or the ride is left half set up.
+    tokio::spawn(claim_and_set_up_ride(ctx, driver_id, ride_id, vc))
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?
+}
+
+/// How long an accept waits for the dispatcher's answer. It only takes long if
+/// dispatch is busy preparing an offer to someone else, in which case the
+/// answer is no anyway.
+const ACCEPT_DECISION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Ask the dispatcher whether this driver gets the ride. Its answer is the only
+/// thing that makes an accept count: the channel being open proves nothing.
+async fn request_accept_decision(
+    ctx: &APIContext,
+    driver_id: &str,
+    ride_id: &RideId,
+) -> Result<AcceptOutcome, String> {
+    let (reply, decision) = AcceptReply::channel();
     let response = DriverResponse {
         driver_id: driver_id.to_owned(),
         accepted: true,
         // Calculate actual response time
         response_time_ms: (Utc::now().timestamp_millis()).max(0) as u64,
+        reply,
     };
-
-    match ctx.dispatch_api_manager.send_driver_response(
+    ctx.dispatch_api_manager.send_driver_response(
         &ride_id.0,
         DispatchEvent::DriverResponse(response),
-    ) {
-        Ok(_) => {
+    )?;
+    match tokio::time::timeout(ACCEPT_DECISION_TIMEOUT, decision).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(_)) => Err("Dispatch ended before answering".to_string()),
+        Err(_) => Err("Timed out waiting for dispatch".to_string()),
+    }
+}
+
+async fn claim_and_set_up_ride(
+    ctx: Arc<APIContext>,
+    driver_id: String,
+    ride_id: RideId,
+    vc: VehicleCategory,
+) -> Result<Json<AcceptedRideResp>, AppError> {
+    match request_accept_decision(&ctx, &driver_id, &ride_id).await {
+        Ok(AcceptOutcome::Failed) => Err(AppError::InternalError(
+            "Could not record the accept, please retry".to_string(),
+        )),
+        Ok(AcceptOutcome::Won) => {
             info!(
                 tag = "Ride Accepted",
                 "✅✅Driver {} accepted ride request {}", driver_id, ride_id.0
@@ -1893,22 +2263,6 @@ pub async fn accept_ride_request(
                 })?;
             //TODO:: notify customer driver on the way
 
-            ctx.db
-                .update_ride_request_status(
-                    ride_id.to_owned(),
-                    RideRequestStatus::Accepted,
-                )
-                .await
-                .map_err(|err| {
-                    tracing::error!(
-                        tag = "accept_ride_request",
-                        driver_id = %driver_id,
-                        ride_id = %ride_id.0,
-                        error = %err,
-                        "DB error updating ride request status to Accepted"
-                    );
-                    AppError::InternalError(err.to_string())
-                })?;
             track::ride_progressed(
                 &ctx,
                 &driver_id,
@@ -1946,10 +2300,10 @@ pub async fn accept_ride_request(
                 chat_available,
             }))
         }
-        Err(err) => {
-            // Channel gone means the SM already finished (cleanup_request was called).
-            // Check whether THIS driver's accept was already processed (idempotent
-            // retry due to mobile network drop) vs a stale offer from a prior dispatch.
+        outcome => {
+            // Refused, or dispatch has finished. Check whether THIS driver's
+            // accept was already processed (idempotent retry due to mobile
+            // network drop) vs a stale offer from a prior dispatch.
             let existing =
                 ctx.db.get_ride_request_by_id(&ride_id).await.ok().flatten();
 
@@ -1971,51 +2325,23 @@ pub async fn accept_ride_request(
                     &ride.customer_id,
                 )
                 .await;
-                let ride_info =
-                    get_ride_info(&ctx.redis, DriverId(driver_id.to_owned()))
-                        .await;
-                let pickup_fare =
-                    ride_info.as_ref().and_then(|i| i.pickup_fare).unwrap_or(0);
-                let (pickup_location, polyline) = ride_info
-                    .and_then(|info| info.ride_data)
-                    .and_then(|rd| match rd {
-                        RideData::Taxi {
-                            pickup_location,
-                            polyline,
-                            ..
-                        } => Some((pickup_location, polyline)),
-                        _ => None,
-                    })
+                return accepted_ride_from_cache(&ctx, &driver_id, &ride)
+                    .await
+                    .map(Json)
                     .ok_or_else(|| {
                         AppError::InternalError(
                             "Ride info not in cache for idempotent accept"
                                 .to_string(),
                         )
-                    })?;
-                let promotion =
-                    discount_on_accepted_ride(&ctx, &ride_id.0, ride.fare)
-                        .await;
-                let chat_available = crate::chat::availability::chat_available(
-                    &ctx,
-                    &ride_id.0,
-                    crate::chat::availability::Counterpart::Rider,
-                    &ride.customer_id,
-                )
-                .await;
-                return Ok(Json(AcceptedRideResp {
-                    pickup_location,
-                    polyline,
-                    pickup_fare,
-                    promotion,
-                    chat_available,
-                }));
+                    });
             }
 
             tracing::warn!(
                 tag = "accept_ride_request",
                 driver_id = %driver_id,
                 ride_id = %ride_id.0,
-                error_message = ?err,
+                outcome = ?outcome,
+                status = 410,
                 "Ride offer no longer active (timed out, cancelled, or already accepted)"
             );
             Err(AppError::Gone(
@@ -2023,6 +2349,210 @@ pub async fn accept_ride_request(
             ))
         }
     }
+}
+
+/// What a driver's app needs to drive to a pickup it has already won, rebuilt
+/// from the ride info cached at accept time. `None` when the cache has expired
+/// or holds a different ride.
+async fn accepted_ride_from_cache(
+    ctx: &Arc<APIContext>,
+    driver_id: &str,
+    ride: &crate::schemas::ride_request::Model,
+) -> Option<AcceptedRideResp> {
+    let ride_info =
+        get_ride_info(&ctx.redis, DriverId(driver_id.to_owned())).await?;
+    if ride_info.ride_id.0 != ride.id {
+        return None;
+    }
+    let pickup_fare = ride_info.pickup_fare.unwrap_or(0);
+    let (pickup_location, polyline) = match ride_info.ride_data? {
+        RideData::Taxi {
+            pickup_location,
+            polyline,
+            ..
+        } => (pickup_location, polyline),
+        _ => return None,
+    };
+    let promotion = discount_on_accepted_ride(ctx, &ride.id, ride.fare).await;
+    let chat_available = crate::chat::availability::chat_available(
+        ctx,
+        &ride.id,
+        crate::chat::availability::Counterpart::Rider,
+        &ride.customer_id,
+    )
+    .await;
+    Some(AcceptedRideResp {
+        pickup_location,
+        polyline,
+        pickup_fare,
+        promotion,
+        chat_available,
+    })
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ActiveRideRole {
+    Driver,
+    Rider,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveRide {
+    pub ride_id: String,
+    pub role: ActiveRideRole,
+    /// `Searching` while dispatch is still looking for a driver, otherwise the
+    /// ride's status (`Accepted`, `Arrived`, `Waitingforrider`, `Inprogress`).
+    pub status: String,
+    /// Absent while searching. With `ride_id` it is what the ride-details
+    /// endpoint takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_id: Option<String>,
+    /// For the driver, the same data the accept returns, so a driver whose
+    /// accept response was lost can still drive to the pickup. Absent for
+    /// riders, and when the cached ride info has expired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<AcceptedRideResp>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActiveRideResp {
+    /// `null` when the caller has no ride in progress.
+    pub ride: Option<ActiveRide>,
+}
+
+/// `GET /api/rides/active`: the caller's current ride, for an app that lost
+/// track of it (a lost accept response, a rider who closed the screen after a
+/// 409, an app restart). Works for drivers and riders alike, and needs no ride
+/// id, since a lost ride id is the problem being solved.
+pub async fn get_active_ride(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(caller_id): Extension<String>,
+) -> Result<Json<ActiveRideResp>, AppError> {
+    let ride = ctx
+        .db
+        .find_active_ride(&caller_id)
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+
+    let Some(ride) = ride else {
+        let searching = ctx.dispatch_api_manager.search_of_rider(&caller_id);
+        return Ok(Json(ActiveRideResp {
+            ride: searching.map(|ride_id| ActiveRide {
+                ride_id,
+                role: ActiveRideRole::Rider,
+                status: "Searching".to_string(),
+                driver_id: None,
+                accepted: None,
+            }),
+        }));
+    };
+
+    let role = if ride.driver_id == caller_id {
+        ActiveRideRole::Driver
+    } else {
+        ActiveRideRole::Rider
+    };
+    let accepted = if role == ActiveRideRole::Driver {
+        accepted_ride_from_cache(&ctx, &caller_id, &ride).await
+    } else {
+        None
+    };
+    Ok(Json(ActiveRideResp {
+        ride: Some(ActiveRide {
+            ride_id: ride.id.clone(),
+            role,
+            status: ride.request_status.to_string(),
+            driver_id: Some(ride.driver_id.clone()),
+            accepted,
+        }),
+    }))
+}
+
+/// A ride's status as `GET /api/rides/{ride_id}/status` reports it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct RideStatusResp {
+    pub ride_id: String,
+    /// The caller's part in this ride.
+    pub role: ActiveRideRole,
+    /// `Searching` while dispatch is looking for a driver, `SearchEnded` when
+    /// it stopped without one. Otherwise the stored status: `Accepted`,
+    /// `Arrived`, `Waitingforrider`, `Inprogress`, `Completed` or `Canceled`
+    /// (`Expired` and `Failed` exist in the schema but nothing writes them).
+    pub status: String,
+    /// For `Canceled`: `customer`, `driver` or `admin`. `null` otherwise.
+    pub canceled_by: Option<String>,
+}
+
+/// `GET /api/rides/{ride_id}/status`: how a ride stands or how it ended, for
+/// either participant. 404 means no driver was ever offered the ride and the
+/// search is over (or the id is wrong): there was never a ride to end. An app that missed events while it was away calls this
+/// for the ride it had on screen to tell a finished trip (rating screen) from
+/// a cancel. Ride-details can't: it only finds `Accepted` rides.
+pub async fn get_ride_status(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(caller_id): Extension<String>,
+    Path(ride_id): Path<RideId>,
+) -> Result<Json<RideStatusResp>, AppError> {
+    let searcher = ctx.dispatch_api_manager.rider_of(&ride_id.0);
+    let Some(ride) = ctx.db.get_ride_request_by_id(&ride_id).await? else {
+        // Dispatch writes the row when it first offers the ride to a driver,
+        // so a search that hasn't reached anyone yet has none.
+        return match searcher {
+            Some(rider) if rider == caller_id => Ok(Json(RideStatusResp {
+                ride_id: ride_id.0,
+                role: ActiveRideRole::Rider,
+                status: "Searching".to_string(),
+                canceled_by: None,
+            })),
+            _ => Err(AppError::NotFound("No such ride".to_string())),
+        };
+    };
+    let searching = searcher.is_some();
+    let status = ride_status_of(&caller_id, &ride, searching);
+    if status.is_none() {
+        tracing::warn!(
+            tag = "ride_status_forbidden",
+            caller_id = %caller_id,
+            ride_id = %ride.id,
+            "Ride status requested by someone not on the ride"
+        );
+    }
+    status.map(Json).ok_or_else(|| {
+        AppError::Forbidden("Not a participant of this ride".to_string())
+    })
+}
+
+/// `None` when the caller isn't on the ride. `searching` is whether dispatch
+/// still holds the search, which is what tells a live `New` row from one
+/// whose search ended without a driver.
+fn ride_status_of(
+    caller_id: &str,
+    ride: &crate::schemas::ride_request::Model,
+    searching: bool,
+) -> Option<RideStatusResp> {
+    if !is_ride_participant(caller_id, ride) {
+        return None;
+    }
+    let role = if caller_id == ride.driver_id {
+        ActiveRideRole::Driver
+    } else {
+        ActiveRideRole::Rider
+    };
+    let status = match ride.request_status {
+        RideRequestStatus::New if searching => "Searching".to_string(),
+        RideRequestStatus::New => "SearchEnded".to_string(),
+        ref other => other.to_string(),
+    };
+    let canceled_by = (ride.request_status == RideRequestStatus::Canceled)
+        .then(|| ride.canceled_by.clone())
+        .flatten();
+    Some(RideStatusResp {
+        ride_id: ride.id.clone(),
+        role,
+        status,
+        canceled_by,
+    })
 }
 
 /// The discount on a ride a driver has just accepted, or `None` for the
@@ -2214,6 +2744,14 @@ pub struct GetAcceptedRideByDriverResp {
     /// participant's app must support it (see `chat::availability`).
     pub chat_available: bool,
 }
+/// Whether `caller_id` is the rider or the driver on `ride`.
+fn is_ride_participant(
+    caller_id: &str,
+    ride: &crate::schemas::ride_request::Model,
+) -> bool {
+    caller_id == ride.customer_id || caller_id == ride.driver_id
+}
+
 pub async fn get_accepted_ride_by_driver(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(caller_id): Extension<String>,
@@ -2228,6 +2766,20 @@ pub async fn get_accepted_ride_by_driver(
         })?;
     // If ride_data is Some, get driver info
     if let Some(ride_data) = ride_data_resp? {
+        // This response carries the driver's decrypted phone and email, so it
+        // is only for the two people on the ride. Checked before anything is
+        // looked up or decrypted.
+        if !is_ride_participant(&caller_id, &ride_data.0) {
+            tracing::warn!(
+                tag = "ride_details_forbidden",
+                caller_id = %caller_id,
+                ride_id = %ride_data.0.id,
+                "Ride details requested by someone not on the ride"
+            );
+            return Err(AppError::Forbidden(
+                "Not a participant of this ride".to_string(),
+            ));
+        }
         let driver_id = DriverId(ride_data.0.driver_id.to_owned());
         let driver_info = ctx
             .db
@@ -2320,8 +2872,12 @@ pub async fn get_accepted_ride_by_driver(
         };
 
         // Relative to the caller: the rider is offered chat when the driver's
-        // app supports it, and the other way round.
-        let counterpart = if caller_id == ride_model.customer_id {
+        // app supports it, and the other way round. Only until pickup.
+        let counterpart = if !RideRequestStatus::BEFORE_PICKUP
+            .contains(&ride_model.request_status)
+        {
+            None
+        } else if caller_id == ride_model.customer_id {
             Some((
                 crate::chat::availability::Counterpart::Driver,
                 ride_model.driver_id.clone(),
@@ -2541,13 +3097,24 @@ pub async fn end_ride(
         .map_err(|err| AppError::InternalError(err.to_string()))?;
 
     if let Some(ride) = ride {
-        ctx.db
-            .update_ride_request_status(
-                ride_id.to_owned(),
-                RideRequestStatus::Completed,
-            )
+        if ride.driver_id != driver_id {
+            return Err(AppError::Forbidden(
+                "Not this ride's driver".to_string(),
+            ));
+        }
+        let first_completion = ctx
+            .db
+            .complete_ride(&ride_id, &driver_id)
             .await
             .map_err(|err| AppError::InternalError(err.to_string()))?;
+        // A retry of a ride this driver already completed still answers 200
+        // and re-runs the idempotent clean-up below, in case the first attempt
+        // died part-way. Anything that counts or bills only runs once.
+        if !first_completion && ride.status != "Completed" {
+            return Err(AppError::Conflict(
+                "Ride is not in progress".to_string(),
+            ));
+        }
 
         // Settle any discount before anything reads the fare. This splits
         // `ride.fare` into what the rider pays and what the driver earns, and
@@ -2622,11 +3189,12 @@ pub async fn end_ride(
             }
         }
 
-        // increment the stats.total_rides
-        ctx.db
-            .update_driver_stats_total_rides(driver_id.to_owned(), &1)
-            .await
-            .map_err(|err| AppError::InternalError(err.to_string()))?;
+        if first_completion {
+            ctx.db
+                .update_driver_stats_total_rides(driver_id.to_owned(), &1)
+                .await
+                .map_err(|err| AppError::InternalError(err.to_string()))?;
+        }
         let mut location_points_for_rides = get_on_going_ride_coordinates(
             &ctx.redis,
             &DriverId(driver_id.to_owned()),
@@ -2660,20 +3228,25 @@ pub async fn end_ride(
         .await;
         crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
 
-        location_points_for_rides.push(body.geo_point);
-        ctx.r_tx
-        .send((
-            ride_id.to_owned(),
-            DriverId(driver_id),
-            location_points_for_rides,
-        ))
-        .await
-        .map_err(|err| {
-            AppError::InternalError(format!(
-                "Failed to send ride coordinates to process_on_going_ride_coordinates: {:?}",
-                err
+        // On a retry the recorded route was already written and its points
+        // cleared, so sending again would overwrite it with the end point
+        // alone — unless the first attempt died before getting this far.
+        if first_completion || !location_points_for_rides.is_empty() {
+            location_points_for_rides.push(body.geo_point);
+            ctx.r_tx
+            .send((
+                ride_id.to_owned(),
+                DriverId(driver_id),
+                location_points_for_rides,
             ))
-        })?;
+            .await
+            .map_err(|err| {
+                AppError::InternalError(format!(
+                    "Failed to send ride coordinates to process_on_going_ride_coordinates: {:?}",
+                    err
+                ))
+            })?;
+        }
         let ride_end_event = RideEndEvent {
             event_id: ulid_string(),
             timestamp: Utc::now().timestamp_millis(),
@@ -3361,6 +3934,56 @@ mod stops_contract_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn waiting_is_free_for_five_minutes() {
+        assert_eq!(waiting_charge_allowance(0), 0);
+        assert_eq!(waiting_charge_allowance(3 * 60), 0);
+        assert_eq!(waiting_charge_allowance(4 * 60), 0);
+    }
+
+    /// The app charges per started minute past five; the server allows that
+    /// plus a minute of slack for recording the arrival late.
+    #[test]
+    fn waiting_past_five_minutes_allows_ten_shillings_a_minute() {
+        assert_eq!(waiting_charge_allowance(5 * 60), 10);
+        assert_eq!(waiting_charge_allowance(8 * 60), 40);
+        assert_eq!(waiting_charge_allowance(8 * 60 + 1), 50);
+        assert_eq!(waiting_charge_allowance(-30), 0);
+    }
+
+    fn surcharges(pairs: &[(&str, i32)]) -> BTreeMap<String, i32> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn surcharges_within_bounds_are_untouched() {
+        let mut s = surcharges(&[("waiting_charge", 30), ("toll", 0)]);
+        assert!(!bound_surcharges(&mut s, 40, 500));
+        assert_eq!(s, surcharges(&[("waiting_charge", 30), ("toll", 0)]));
+    }
+
+    #[test]
+    fn an_inflated_waiting_charge_is_cut_to_what_was_waited() {
+        let mut s = surcharges(&[("waiting_charge", 100_000)]);
+        assert!(bound_surcharges(&mut s, 40, 500));
+        assert_eq!(s["waiting_charge"], 40);
+    }
+
+    #[test]
+    fn other_surcharges_are_capped_separately() {
+        let mut s = surcharges(&[("toll", 9_999), ("extra_dx", 200)]);
+        assert!(bound_surcharges(&mut s, 0, 500));
+        assert_eq!(s, surcharges(&[("toll", 500), ("extra_dx", 200)]));
+    }
+
+    /// A negative surcharge would lower the rider's fare below the estimate.
+    #[test]
+    fn negative_surcharges_become_zero() {
+        let mut s = surcharges(&[("waiting_charge", -500), ("toll", -1)]);
+        assert!(bound_surcharges(&mut s, 40, 500));
+        assert_eq!(s, surcharges(&[("waiting_charge", 0), ("toll", 0)]));
+    }
+
     fn accepted() -> Option<RideRequestStatus> {
         Some(RideRequestStatus::Accepted)
     }
@@ -3549,5 +4172,94 @@ mod heading_tests {
             heading_after(Some(&last), &at(-1.28002, 36.81)),
             Some(90.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod ride_details_access_tests {
+    use super::is_ride_participant;
+    use crate::schemas::ride_request;
+
+    fn ride() -> ride_request::Model {
+        ride_request::Model {
+            id: "ride-1".to_string(),
+            customer_id: "rider-1".to_string(),
+            driver_id: "driver-1".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_rider_and_the_driver_can_see_their_ride() {
+        assert!(is_ride_participant("rider-1", &ride()));
+        assert!(is_ride_participant("driver-1", &ride()));
+    }
+
+    #[test]
+    fn nobody_else_can() {
+        assert!(!is_ride_participant("someone-else", &ride()));
+        assert!(!is_ride_participant("", &ride()));
+    }
+}
+
+#[cfg(test)]
+mod ride_status_tests {
+    use super::{ActiveRideRole, ride_status_of};
+    use crate::schemas::ride_request::{self, RideRequestStatus};
+
+    fn ride(status: RideRequestStatus) -> ride_request::Model {
+        ride_request::Model {
+            id: "ride-1".to_string(),
+            customer_id: "rider-1".to_string(),
+            driver_id: "driver-1".to_string(),
+            request_status: status,
+            ..Default::default()
+        }
+    }
+
+    fn status(ride: &ride_request::Model, searching: bool) -> String {
+        ride_status_of("rider-1", ride, searching).unwrap().status
+    }
+
+    #[test]
+    fn a_finished_trip_and_a_cancel_are_told_apart() {
+        assert_eq!(
+            status(&ride(RideRequestStatus::Completed), false),
+            "Completed"
+        );
+
+        let mut cancelled = ride(RideRequestStatus::Canceled);
+        cancelled.canceled_by = Some("driver".to_string());
+        let resp = ride_status_of("rider-1", &cancelled, false).unwrap();
+        assert_eq!(resp.status, "Canceled");
+        assert_eq!(resp.canceled_by.as_deref(), Some("driver"));
+    }
+
+    #[test]
+    fn a_new_ride_is_searching_only_while_dispatch_holds_it() {
+        assert_eq!(status(&ride(RideRequestStatus::New), true), "Searching");
+        assert_eq!(status(&ride(RideRequestStatus::New), false), "SearchEnded");
+    }
+
+    #[test]
+    fn canceled_by_is_only_reported_for_a_cancel() {
+        let mut reopened = ride(RideRequestStatus::Accepted);
+        reopened.canceled_by = Some("customer".to_string());
+        let resp = ride_status_of("rider-1", &reopened, false).unwrap();
+        assert_eq!(resp.canceled_by, None);
+    }
+
+    #[test]
+    fn each_side_sees_its_role_and_nobody_else_sees_anything() {
+        let r = ride(RideRequestStatus::Inprogress);
+        assert_eq!(
+            ride_status_of("rider-1", &r, false).unwrap().role,
+            ActiveRideRole::Rider
+        );
+        assert_eq!(
+            ride_status_of("driver-1", &r, false).unwrap().role,
+            ActiveRideRole::Driver
+        );
+        assert!(ride_status_of("someone-else", &r, false).is_none());
     }
 }

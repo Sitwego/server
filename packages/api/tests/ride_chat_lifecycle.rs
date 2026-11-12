@@ -129,6 +129,28 @@ async fn the_ride_ending_closes_the_conversation_and_tells_sessions_once() {
 }
 
 #[tokio::test]
+async fn the_trip_starting_closes_the_conversation() {
+    let w = World::new().await;
+    w.chat().ride_accepted(&w.ride_id, &w.driver_id, &w.rider_id).await;
+    let conv = w.current().await;
+    let mut live = w.hub.subscribe(&conv.id);
+
+    w.chat().trip_started(&w.ride_id).await;
+    assert_eq!(
+        next(&mut live).await,
+        HubEvent::Closed {
+            reason: CloseReason::RideEnded
+        }
+    );
+    assert!(!w.current().await.is_open());
+
+    // Completing the ride later closes nothing more and announces nothing.
+    w.chat().ride_ended(&w.ride_id).await;
+    silent(&mut live).await;
+    w.finish().await;
+}
+
+#[tokio::test]
 async fn a_ride_that_never_had_a_driver_ends_quietly() {
     let w = World::new().await;
     w.chat().ride_ended(&w.ride_id).await;

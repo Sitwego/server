@@ -1,22 +1,31 @@
 use anyhow::Context;
 use chrono::Utc;
 use db_store::Database;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use std::pin::Pin;
 
 use crate::schemas::ride_request::RideRequestStatus;
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, Condition, ConnectionTrait,
     DbBackend, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter,
-    QueryOrder, Statement, Value,
+    QueryOrder, QuerySelect, Statement, TransactionTrait, Value,
 };
 use tokio::try_join;
 use tracing::info_span;
 // use time::OffsetDateTime;
-use crate::schemas::{location, ride_request, ride_request_stop};
+use super::driver_stats::increment_driver_stats;
+use crate::schemas::{driver_stats, location, ride_request, ride_request_stop};
 use crate::types::*;
 use crate::{schemas::ride, types::DriverId};
 // use tracing::{info, warn};
+
+/// A ride whose row hasn't changed in this long is treated as abandoned rather
+/// than active. Every ride changes status at least at pickup and at the end.
+pub const ACTIVE_RIDE_MAX_IDLE_HOURS: i64 = 12;
+
+/// `cancel_reason` on a request the rider abandoned during dispatch. It also
+/// marks the row as safe to reopen if the rider searches again.
+pub const SEARCH_CANCEL_REASON: &str = "rider_cancelled_search";
 
 /// One exploded point of a ride's stored linestring (PostGIS X = lon, Y = lat).
 #[derive(Debug, FromQueryResult)]
@@ -72,7 +81,7 @@ pub trait RideQueries {
         to: String,
         end_otp: String,
         stop_location_ids: Vec<String>,
-    ) -> impl std::future::Future<Output = utils::Result<()>> + Send;
+    ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
     /// Intermediate stop locations of a ride request, ordered by
     /// `stop_order`. Empty for direct rides.
     fn get_ride_request_stops(
@@ -124,6 +133,48 @@ pub trait RideQueries {
         reason: &str,
         note: Option<&str>,
         canceled_by: &str,
+    ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
+    /// Claim a request for the driver currently holding its offer. Only the
+    /// dispatcher calls this, so accept and cancel have one place to race:
+    /// `Ok(false)` means the request is no longer an open offer to this driver.
+    fn accept_ride_request(
+        &self,
+        ride_id: &RideId,
+        driver_id: &str,
+    ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
+    /// Close a request the rider abandoned while dispatch was still searching.
+    /// Unlike `cancel_ride_request` this never touches a ride a driver has
+    /// already claimed: `Ok(false)` means the request isn't open, or has no row
+    /// yet because no offer has gone out.
+    fn cancel_search_request(
+        &self,
+        ride_id: &RideId,
+    ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
+    /// Let a rider search again with the same request id after abandoning a
+    /// search. Rides cancelled any other way stay closed.
+    fn reopen_cancelled_search(
+        &self,
+        ride_id: &RideId,
+        rider_id: &str,
+    ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
+    /// The ride `user_id` is on right now, as driver or rider: the most
+    /// recently updated one that is accepted but not finished. Rows not
+    /// touched for `ACTIVE_RIDE_MAX_IDLE_HOURS` are ignored, so a ride left
+    /// open by a crash or an old bug can't trap an app on a dead trip.
+    fn find_active_ride(
+        &self,
+        user_id: &str,
+    ) -> impl std::future::Future<
+        Output = utils::Result<Option<ride_request::Model>>,
+    > + Send;
+    /// Atomically complete an in-progress ride for its own driver. Returns
+    /// `Ok(false)` when nothing moved — another driver's ride, or one that is
+    /// not `Inprogress` (including already `Completed`) — so a repeat cannot
+    /// push `trip_end_time` past the billing watermark and bill it again.
+    fn complete_ride(
+        &self,
+        ride_id: &RideId,
+        driver_id: &str,
     ) -> impl std::future::Future<Output = utils::Result<bool>> + Send;
     fn get_current_ride_info(
         &self,
@@ -335,7 +386,7 @@ impl RideQueries for Database {
         to_id: String,
         end_otp: String,
         stop_location_ids: Vec<String>,
-    ) -> utils::Result<()> {
+    ) -> utils::Result<bool> {
         self.transaction(move |tx| {
             let id = updated_rq_model.id.clone();
             let driver_id = updated_rq_model.driver_id.clone();
@@ -382,13 +433,12 @@ impl RideQueries for Database {
                     cancel_note: ActiveValue::NotSet,
                     canceled_by: ActiveValue::NotSet,
                 };
-                ride_request::Entity::insert(rq_model)
+                let written = ride_request::Entity::insert(rq_model)
                     .on_conflict(
                         OnConflict::column(ride_request::Column::Id)
                             .update_columns([
                                 ride_request::Column::DriverId,
                                 ride_request::Column::Fare,
-                                ride_request::Column::RequestStatus,
                                 ride_request::Column::EstimatedDistanceToPickup,
                                 ride_request::Column::EstimatedDurationToPickup,
                                 ride_request::Column::SearchRequestValidTill,
@@ -399,10 +449,19 @@ impl RideQueries for Database {
                                 ride_request::Column::Message,
                                 ride_request::Column::Otp,
                             ])
+                            // Another offer may only overwrite an open
+                            // request. Without this, re-dispatch would pull
+                            // a cancelled or claimed ride back to a new driver.
+                            .action_and_where(Expr::cust(
+                                "ride_requests.request_status = 'New'::ride_request_status",
+                            ))
                             .to_owned(),
                     )
-                    .exec(&*tx)
+                    .exec_without_returning(&*tx)
                     .await?;
+                if written == 0 {
+                    return Ok(false);
+                }
 
                 // Upsert stop rows. Re-dispatch to another driver reuses the
                 // same request id with the same stop count, so conflicting
@@ -431,12 +490,11 @@ impl RideQueries for Database {
                         .exec(&*tx)
                         .await?;
                 }
-                Ok(())
+                Ok(true)
             })
-                as Pin<Box<dyn Future<Output = utils::Result<()>> + Send>>
+                as Pin<Box<dyn Future<Output = utils::Result<bool>> + Send>>
         })
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn start_ride(
@@ -618,6 +676,17 @@ impl RideQueries for Database {
             let note = note.clone();
             let canceled_by = canceled_by.clone();
             Box::pin(async move {
+                // Locked so the status read here is the one the flip below
+                // replaces: whether a driver's cancel counts against them
+                // depends on the ride having been accepted.
+                let before = ride_request::Entity::find_by_id(ride_id.clone())
+                    .lock_exclusive()
+                    .one(&*tx)
+                    .await?;
+
+                let by_driver =
+                    canceled_by == AccountType::Driver.to_string();
+
                 // The status guard makes the flip atomic: a request that a
                 // concurrent cancel or completion already closed is left
                 // untouched and reported via `Ok(false)`.
@@ -641,6 +710,22 @@ impl RideQueries for Database {
                     })?;
                 if res.rows_affected() == 0 {
                     return Ok(false);
+                }
+
+                if let Some(before) = before
+                    && by_driver
+                    && RideRequestStatus::ON_TRIP
+                        .contains(&before.request_status)
+                {
+                    increment_driver_stats(
+                        &*tx,
+                        vec![(
+                            driver_stats::Column::AcceptedRidesCancelled,
+                            1,
+                        )],
+                        &before.driver_id,
+                    )
+                    .await?;
                 }
 
                 // Mirror the status onto the ride row when one exists, like
@@ -673,6 +758,160 @@ impl RideQueries for Database {
             })
         })
         .await
+    }
+
+    async fn accept_ride_request(
+        &self,
+        ride_id: &RideId,
+        driver_id: &str,
+    ) -> utils::Result<bool> {
+        let ride_id = ride_id.0.clone();
+        let driver_id = driver_id.to_owned();
+        self.transaction(move |tx| {
+            let ride_id = ride_id.clone();
+            let driver_id = driver_id.clone();
+            Box::pin(async move {
+                let res = tx
+                    .execute(Statement::from_sql_and_values(
+                        DbBackend::Postgres,
+                        "UPDATE ride_requests SET request_status = 'Accepted'::ride_request_status, updated_at = $1 WHERE id = $2 AND driver_id = $3 AND request_status = 'New'::ride_request_status",
+                        vec![
+                            Value::ChronoDateTimeUtc(Some(Box::new(Utc::now()))),
+                            ride_id.into(),
+                            driver_id.clone().into(),
+                        ],
+                    ))
+                    .await?;
+                if res.rows_affected() == 0 {
+                    return Ok(false);
+                }
+
+                // Counted with the claim, so a repeated accept, which claims
+                // nothing, counts nothing either.
+                increment_driver_stats(
+                    &*tx,
+                    vec![
+                        (driver_stats::Column::OffersReceived, 1),
+                        (driver_stats::Column::OffersAccepted, 1),
+                    ],
+                    &driver_id,
+                )
+                .await?;
+                Ok(true)
+            })
+        })
+        .await
+    }
+
+    async fn cancel_search_request(
+        &self,
+        ride_id: &RideId,
+    ) -> utils::Result<bool> {
+        let res = self
+            .conn()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE ride_requests SET request_status = 'Canceled'::ride_request_status, cancel_reason = $1, canceled_by = 'customer', updated_at = $2 WHERE id = $3 AND request_status = 'New'::ride_request_status",
+                vec![
+                    SEARCH_CANCEL_REASON.into(),
+                    Value::ChronoDateTimeUtc(Some(Box::new(Utc::now()))),
+                    ride_id.0.clone().into(),
+                ],
+            ))
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn reopen_cancelled_search(
+        &self,
+        ride_id: &RideId,
+        rider_id: &str,
+    ) -> utils::Result<bool> {
+        let res = self
+            .conn()
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE ride_requests SET request_status = 'New'::ride_request_status, cancel_reason = NULL, cancel_note = NULL, canceled_by = NULL, updated_at = $1 WHERE id = $2 AND customer_id = $3 AND request_status = 'Canceled'::ride_request_status AND cancel_reason = $4",
+                vec![
+                    Value::ChronoDateTimeUtc(Some(Box::new(Utc::now()))),
+                    ride_id.0.clone().into(),
+                    rider_id.into(),
+                    SEARCH_CANCEL_REASON.into(),
+                ],
+            ))
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn find_active_ride(
+        &self,
+        user_id: &str,
+    ) -> utils::Result<Option<ride_request::Model>> {
+        let cutoff =
+            Utc::now() - chrono::Duration::hours(ACTIVE_RIDE_MAX_IDLE_HOURS);
+        // Two lookups rather than one OR, so each can use its partial index.
+        let on_trip_as = |column: ride_request::Column| {
+            ride_request::Entity::find()
+                .filter(column.eq(user_id))
+                .filter(
+                    ride_request::Column::RequestStatus
+                        .is_in(RideRequestStatus::ON_TRIP),
+                )
+                .filter(ride_request::Column::UpdatedAt.gt(cutoff))
+                .order_by_desc(ride_request::Column::UpdatedAt)
+                .one(self.conn())
+        };
+        let (as_driver, as_rider) = try_join!(
+            on_trip_as(ride_request::Column::DriverId),
+            on_trip_as(ride_request::Column::CustomerId),
+        )?;
+        Ok(match (as_driver, as_rider) {
+            (Some(d), Some(r)) => {
+                Some(if r.updated_at > d.updated_at { r } else { d })
+            }
+            (d, r) => d.or(r),
+        })
+    }
+
+    async fn complete_ride(
+        &self,
+        ride_id: &RideId,
+        driver_id: &str,
+    ) -> utils::Result<bool> {
+        // READ COMMITTED, not `self.transaction`'s SERIALIZABLE: concurrent
+        // callers block on the row lock, re-check the WHERE against the
+        // committed row, and see 0 rows — exactly one completion, no 40001
+        // surfacing to the app as a 500.
+        let tx = self.conn().begin().await?;
+        let now = Utc::now();
+        let res = tx
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE ride SET status = 'Completed', updated_at = $1, trip_end_time = $1 WHERE id = $2 AND driver_id = $3 AND status = 'Inprogress'",
+                vec![
+                    Value::ChronoDateTimeUtc(Some(Box::new(now))),
+                    Value::String(Some(Box::new(ride_id.0.clone()))),
+                    Value::String(Some(Box::new(driver_id.to_owned()))),
+                ],
+            ))
+            .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        tx.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE ride_requests SET request_status = 'Completed'::ride_request_status, updated_at = $1 WHERE id = $2",
+            vec![
+                Value::ChronoDateTimeUtc(Some(Box::new(now))),
+                Value::String(Some(Box::new(ride_id.0.clone()))),
+            ],
+        ))
+        .await?;
+        tx.commit().await?;
+
+        Ok(true)
     }
 
     async fn get_current_ride_info(

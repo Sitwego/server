@@ -1,3 +1,5 @@
+pub mod ride_cancel;
+
 use std::sync::Arc;
 
 use db_store::Database;

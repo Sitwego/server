@@ -105,6 +105,9 @@ pub struct SimpleDriverProfile {
     pub rating: Option<f64>,
     pub total_earnings: Option<f64>,
     pub total_rides: Option<i32>,
+    pub offers_received: Option<i32>,
+    pub offers_accepted: Option<i32>,
+    pub accepted_rides_cancelled: Option<i32>,
     pub activated: Option<bool>,
     pub amount_due: Option<Decimal>,
     pub is_plan_active: Option<bool>,
@@ -599,6 +602,18 @@ impl DriverQueries for Database {
                 "total_earnings",
             )
             .select_column_as(driver_stats::Column::TotalRides, "total_rides")
+            .select_column_as(
+                driver_stats::Column::OffersReceived,
+                "offers_received",
+            )
+            .select_column_as(
+                driver_stats::Column::OffersAccepted,
+                "offers_accepted",
+            )
+            .select_column_as(
+                driver_stats::Column::AcceptedRidesCancelled,
+                "accepted_rides_cancelled",
+            )
             .select_column_as(profile::Column::FirstName, "first_name")
             .select_column_as(profile::Column::IsNew, "is_new")
             .select_column_as(profile::Column::Verified, "verified")
