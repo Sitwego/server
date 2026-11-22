@@ -24,7 +24,7 @@ use sea_orm::{
     IsolationLevel, Statement, TransactionTrait, Value,
 };
 use serde::Serialize;
-use tracing::warn;
+use tracing::{info, warn};
 use utils::gen_strings::ulid_string;
 
 use crate::dispatch::presence::PRESENCE_WINDOW;
@@ -181,7 +181,8 @@ pub enum OfflineOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RideEndOutcome {
     /// Whether the driver should go back into the dispatch pool. False when
-    /// they asked to go offline during the ride, or are already on another.
+    /// they asked to go offline during the ride, are already on another, or
+    /// have no open session (offline, holding a ride that was never tracked).
     pub stay_online: bool,
 }
 
@@ -508,7 +509,8 @@ pub trait OnlineTrackingQueries {
     ) -> impl Future<Output = Result<Progress, AppError>> + Send;
 
     /// Records a ride completing or being cancelled, and moves the driver to
-    /// AVAILABLE or ends the session if they asked to go offline.
+    /// AVAILABLE or ends the session if they asked to go offline. Never opens
+    /// a session: with none open, it records nothing and keeps them offline.
     fn tracking_ride_ended(
         &self,
         driver_id: &str,
@@ -765,9 +767,21 @@ impl OnlineTrackingQueries for Database {
         let ride_id = ride_id.to_owned();
         read_committed(self, |tx| async move {
             let result = async {
-                let (session, _) =
-                    lock_or_open_session(&tx, &driver_id, at, "reconciled")
-                        .await?;
+                // A driver holding a tracked ride always has an open session:
+                // accepting opens one, and going offline mid-ride is deferred
+                // until the ride ends. No session means the driver is offline
+                // and the ride was never tracked (a stale ride an admin
+                // closes, say). There is no time to close, and opening a
+                // session here would put an offline driver back online.
+                let Some(session) = lock_open_session(&tx, &driver_id).await?
+                else {
+                    info!(
+                        tag = "online_time",
+                        driver_id, ride_id,
+                        "ride ended with no open session; driver stays offline"
+                    );
+                    return Ok(RideEndOutcome { stay_online: false });
+                };
                 let open = open_interval(&tx, &driver_id).await?;
                 let open_activity = open.as_ref().map(IntervalRow::open).transpose()?;
                 let at = at.not_before(session.started_at.to_utc());

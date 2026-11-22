@@ -838,3 +838,32 @@ async fn a_ride_stuck_in_progress_does_not_block_tracking() {
         .count();
     assert_eq!(on_trip, 1);
 }
+
+/// Ending a ride for a driver with no open session (offline, holding a ride
+/// that was never tracked, which an admin then cancels) records nothing and
+/// keeps them offline. It used to open a session and an AVAILABLE interval
+/// and tell the caller to put the driver back in the dispatch pool.
+#[tokio::test]
+async fn a_ride_ending_with_no_session_keeps_the_driver_offline() {
+    let _turn = SERIAL.lock().await;
+    let h = Harness::new().await;
+    let d = h.driver().await;
+    let ride = h.ride(&d, "Accepted").await;
+
+    for outcome in [RideOutcome::Canceled, RideOutcome::Completed] {
+        let end =
+            h.db.tracking_ride_ended(&d, &ride, outcome, h.at(60))
+                .await
+                .unwrap();
+        assert!(!end.stay_online, "{outcome:?} must not re-pool");
+    }
+    assert_eq!(h.open_count(&d).await, (0, 0));
+    assert!(h.intervals(&d).await.is_empty(), "nothing recorded");
+    assert_eq!(h.today(&d, 600).await.online_secs, 0);
+
+    // The same driver going online later starts a normal session.
+    h.set_status(&ride, "Canceled").await;
+    h.db.tracking_go_online(&d, h.at(900)).await.unwrap();
+    assert_eq!(h.open_count(&d).await, (1, 1));
+    assert_eq!(h.intervals(&d).await[0].state, "AVAILABLE");
+}

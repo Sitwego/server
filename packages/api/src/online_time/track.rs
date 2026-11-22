@@ -75,7 +75,8 @@ pub async fn ride_progressed(
 }
 
 /// Records the ride ending and puts the driver back in the dispatch pool,
-/// unless they asked to go offline during it.
+/// unless they asked to go offline during it or had no open session (an
+/// offline driver whose untracked ride an admin closed, say).
 ///
 /// If tracking fails the driver is re-pooled anyway: a driver silently left
 /// out of dispatch loses work, while a wrongly re-pooled one only has to tap
