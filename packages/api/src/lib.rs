@@ -17,6 +17,7 @@ pub mod notif;
 pub mod online_time;
 pub mod promotions;
 pub mod request;
+pub mod ride_funnel;
 pub mod safety;
 pub mod simd_json;
 pub mod tracking;

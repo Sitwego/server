@@ -34,6 +34,7 @@ use utils::{
 };
 
 use crate::online_time::{Activity, RideOutcome, track};
+use crate::ride_funnel::{self, SearchOutcome};
 use crate::{
     APIContext,
     api::ride_request::{self, RequestDriver, RequestRideData, RiderDataInfo},
@@ -629,6 +630,11 @@ pub struct RideReq {
     /// `MAX_RIDE_STOPS`. Omitted or empty keeps the direct-ride behavior.
     #[serde(default)]
     stops: Option<Vec<RequestRideData>>,
+    /// The deliberate search this estimate belongs to, made once by the app
+    /// when the rider confirmed the trip and resent on retries. Counted by
+    /// the ride funnel; older builds omit it. See `crate::ride_funnel`.
+    #[serde(default)]
+    search_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct FairEstimateResponse {
@@ -640,13 +646,51 @@ pub struct FairEstimateResponse {
 }
 
 pub async fn ride_fair_estimation(
-    Extension(_client_id): Extension<String>,
+    Extension(client_id): Extension<String>,
     Extension(ctx): Extension<Arc<APIContext>>,
     Json(body): Json<RideReq>,
 ) -> Result<Json<FairEstimateResponse>, AppError> {
-    let RideReq { from, to, stops } = body.clone();
+    let RideReq {
+        from,
+        to,
+        stops,
+        search_id,
+    } = body;
     let stops = validate_stops(stops)?;
 
+    // Counted before the work, so an estimate that fails or never returns is
+    // still a search the rider made (its outcome stays `pending`).
+    let search = match ride_funnel::countable_search(
+        search_id.as_deref(),
+        &from.geo_point,
+        &to.geo_point,
+    ) {
+        Some(id) => ride_funnel::begin_search(&ctx, &client_id, id).await,
+        None => None,
+    };
+
+    let result = estimate_fares(&ctx, from, to, stops).await;
+
+    if let Some(search) = &search {
+        let (outcome, options) = match &result {
+            Ok(resp) => (
+                SearchOutcome::of_estimates(resp.estimates.len()),
+                Some(resp.estimates.len()),
+            ),
+            Err(_) => (SearchOutcome::Error, None),
+        };
+        ride_funnel::finish_search(&ctx, &client_id, search, outcome, options)
+            .await;
+    }
+    result.map(Json)
+}
+
+async fn estimate_fares(
+    ctx: &Arc<APIContext>,
+    from: RequestRideData,
+    to: RequestRideData,
+    stops: Vec<RequestRideData>,
+) -> Result<FairEstimateResponse, AppError> {
     #[cfg(feature = "reqwest-middleware")]
     let (line_str, dx, dr) = {
         let base_url = if ctx.config.is_dev() {
@@ -733,13 +777,13 @@ pub async fn ride_fair_estimation(
             ))
         })?;
 
-    Ok(Json(FairEstimateResponse {
+    Ok(FairEstimateResponse {
         line_str,
         distance: dx,
         search_req_id,
         duration: convert_seconds(dr),
         estimates: fair_estimate,
-    }))
+    })
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -764,6 +808,11 @@ pub struct SendRideRequestData {
     /// booking and the reservation cannot diverge. Older clients omit it.
     #[serde(default)]
     promotion_code: Option<String>,
+    /// The search this booking came from (the same id sent to
+    /// /ride-fair-estimation). Linked only when the search is this rider's;
+    /// older clients omit it and book exactly as before.
+    #[serde(default)]
+    search_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -831,6 +880,7 @@ pub async fn send_ride_request(
     };
 
     let stops = validate_stops(data.stops)?;
+    let search_id = data.search_id;
 
     // The fare, distance and duration are the server's, priced from the
     // route it cached for this search — never the client's numbers, which
@@ -925,6 +975,17 @@ pub async fn send_ride_request(
         );
     }
 
+    // The funnel's "requested": recorded once the id is ours, so a resend
+    // refused above records nothing, and before dispatch can accept.
+    let funnel_attempt = ride_funnel::record_booking(
+        &ctx,
+        &q.q,
+        &client_id,
+        search_id.as_deref(),
+        Some(category.to_string().as_str()),
+    )
+    .await;
+
     // Reserve the discount here — after the request is registered (so the id
     // is ours) and before dispatch is enqueued. A promotion that cannot be
     // reserved must never silently downgrade the ride to full price without
@@ -983,6 +1044,7 @@ pub async fn send_ride_request(
                 "Failed to release promotion after dispatch enqueue failed"
             );
         }
+        ride_funnel::discard_booking(&ctx, funnel_attempt).await;
         return Err(AppError::InternalError(format!(
             "Failed to enqueue dispatch job: {:?}",
             err
@@ -1347,6 +1409,7 @@ pub async fn rider_cancel_ride_request(
             "No running dispatch to signal"
         );
     }
+    ride_funnel::record_search_cancelled(&ctx, &ride_id.0).await;
     log_cancel_outcome(
         "rider_cancel_ride_request",
         &ride_id,

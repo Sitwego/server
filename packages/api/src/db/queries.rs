@@ -24,6 +24,7 @@ pub mod resubmission;
 pub mod ride;
 pub mod ride_chat;
 pub mod ride_fare;
+pub mod ride_funnel;
 pub mod safety;
 pub mod session_revocation;
 pub mod stk_collection;
