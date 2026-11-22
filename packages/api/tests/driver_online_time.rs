@@ -782,3 +782,59 @@ async fn a_driver_already_online_is_adopted_from_now_not_backfilled() {
     h.sweep(11 * 60).await;
     assert_eq!(h.intervals(&online).await.len(), 1);
 }
+
+/// A ride left in progress after its time was recorded and closed (a stale
+/// status, as with old test rides) must not break going online, adoption by
+/// the sweep, or the stale-session check. Each used to: the held ride's
+/// activity was replayed into the one-interval-per-ride-state index, and the
+/// sweep skipped the stale check after a reconcile that did nothing.
+#[tokio::test]
+async fn a_ride_stuck_in_progress_does_not_block_tracking() {
+    let _turn = SERIAL.lock().await;
+    let h = Harness::new().await;
+    let d = h.driver().await;
+    h.db.tracking_go_online(&d, h.at(0)).await.unwrap();
+    let ride = h.ride(&d, "Inprogress").await;
+    h.db.tracking_ride_progress(&d, &ride, Activity::OnTrip, h.at(60))
+        .await
+        .unwrap();
+    // The trip's end is tracked, but the ride row stays Inprogress.
+    h.db.tracking_ride_ended(&d, &ride, RideOutcome::Canceled, h.at(120))
+        .await
+        .unwrap();
+    h.db.tracking_go_offline(&d, SessionEnd::DriverOffline, h.at(180))
+        .await
+        .unwrap();
+    assert_eq!(h.open_count(&d).await, (0, 0));
+
+    // Going online again opens an AVAILABLE session.
+    h.db.tracking_go_online(&d, h.at(600)).await.unwrap();
+    let open = h.intervals(&d).await.pop().unwrap();
+    assert_eq!(open.state, "AVAILABLE");
+    assert!(open.ended_at.is_none());
+
+    // A silent session still ends past the grace period, held ride or not.
+    h.pool.add_driver(&d, 1.0).await.unwrap();
+    h.ping(&d, h.t0 + Duration::seconds(660)).await;
+    let sweep = h.sweep(660 + GRACE.num_seconds() + 60).await;
+    assert!(sweep.stale_closed >= 1);
+    assert_eq!(h.open_count(&d).await, (0, 0));
+    assert!(!h.in_pool(&d).await);
+
+    // Online by presence with no session: the sweep adopts them.
+    h.pool.add_driver(&d, 1.0).await.unwrap();
+    h.ping_idle(&d, h.t0 + Duration::seconds(2000)).await;
+    let sweep = h.sweep(2000).await;
+    assert!(sweep.adopted >= 1);
+    assert_eq!(h.open_count(&d).await, (1, 1));
+    assert_eq!(h.intervals(&d).await.pop().unwrap().state, "AVAILABLE");
+
+    // Only one ON_TRIP interval for the ride, ever.
+    let on_trip = h
+        .intervals(&d)
+        .await
+        .into_iter()
+        .filter(|i| i.ride_request_id.as_deref() == Some(ride.as_str()))
+        .count();
+    assert_eq!(on_trip, 1);
+}

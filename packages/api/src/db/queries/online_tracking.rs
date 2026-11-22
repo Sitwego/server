@@ -412,6 +412,22 @@ async fn open_with_initial_activity(
         lock_or_open_session(tx, driver_id, at, started_reason).await?;
     if opened {
         let (state, ride) = match active_ride(tx, driver_id).await? {
+            // Already recorded once and since closed: the ride status is
+            // stale (a ride left in progress), and replaying the activity
+            // would count its time twice and break the one-interval-per-
+            // ride-state rule. The driver starts AVAILABLE instead.
+            Some((ride, state))
+                if ride_interval_exists(tx, &ride, state).await? =>
+            {
+                warn!(
+                    tag = "online_time",
+                    driver_id,
+                    ride_id = ride,
+                    state = state.as_str(),
+                    "held ride's activity was already recorded; starting available"
+                );
+                (Activity::Available, None)
+            }
             Some((ride, state)) => (state, Some(ride)),
             None => (Activity::Available, None),
         };

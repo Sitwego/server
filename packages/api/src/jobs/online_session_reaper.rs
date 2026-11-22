@@ -28,8 +28,10 @@ use crate::APIContext;
 use crate::cache::read_writer::drivers_last_locations;
 use crate::dispatch::dispatch::DriverPoolManager;
 use crate::dispatch::presence::{PRESENCE_WINDOW, online_drivers};
-use crate::online_time::{Activity, RideOutcome};
-use crate::queries::online_tracking::{At, OnlineTrackingQueries};
+use crate::online_time::{Activity, Progress, RideOutcome};
+use crate::queries::online_tracking::{
+    At, IntervalRow, OnlineTrackingQueries, RideStatusRow, SessionRow,
+};
 use crate::schemas::ride_request::RideRequestStatus;
 use crate::types::DriverId;
 
@@ -44,6 +46,9 @@ pub struct Sweep {
     pub gaps_cleared: usize,
     pub reconciled: usize,
     pub adopted: usize,
+    /// Drivers whose step failed this run. Each is logged and the sweep moves
+    /// on, so one bad row never stops the others from being swept.
+    pub failed: usize,
 }
 
 pub async fn schedule(
@@ -96,13 +101,20 @@ pub async fn run_once(
         if open.iter().any(|(s, _)| s.driver_id == driver.driver_id) {
             continue;
         }
-        if db.tracking_adopt(&driver.driver_id, At::observed(now)).await? {
-            info!(
-                tag = "online_time",
-                driver_id = driver.driver_id,
-                "online without a session; adopted"
-            );
-            sweep.adopted += 1;
+        match db.tracking_adopt(&driver.driver_id, At::observed(now)).await {
+            Ok(true) => {
+                info!(
+                    tag = "online_time",
+                    driver_id = driver.driver_id,
+                    "online without a session; adopted"
+                );
+                sweep.adopted += 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                error!(tag = "online_time", driver_id = driver.driver_id, error = ?err, "failed to adopt online driver");
+                sweep.failed += 1;
+            }
         }
     }
     if open.is_empty() {
@@ -151,99 +163,140 @@ pub async fn run_once(
 
     for ((session, interval), seen) in open.iter().zip(seen) {
         let driver_id = session.driver_id.as_str();
-        let quiet_for = now - seen;
-        match interval.as_ref().map(|i| (i, i.ride_request_id.as_deref())) {
-            Some((interval, Some(ride_id))) => {
-                let ride = ride_statuses.iter().find(|r| r.id == ride_id);
-                let ended = ride.and_then(|ride| {
-                    let status = ride.status().ok()?;
-                    let moved_on = ride.driver_id != driver_id
-                        || !RideRequestStatus::ON_TRIP.contains(&status);
-                    (moved_on && now - ride.updated_at.to_utc() > SETTLE).then(
-                        || {
-                            let outcome =
-                                if status == RideRequestStatus::Completed {
-                                    RideOutcome::Completed
-                                } else {
-                                    RideOutcome::Canceled
-                                };
-                            (outcome, ride.updated_at.to_utc())
-                        },
-                    )
-                });
-                if let Some((outcome, at)) = ended {
-                    warn!(
-                        tag = "online_time",
+        let swept = sweep_session(
+            db,
+            pool,
+            grace,
+            now,
+            session,
+            interval.as_ref(),
+            seen,
+            &ride_statuses,
+            &active_rides,
+            &mut sweep,
+        )
+        .await;
+        if let Err(err) = swept {
+            error!(tag = "online_time", driver_id, error = ?err, "failed to sweep session");
+            sweep.failed += 1;
+        }
+    }
+    Ok(sweep)
+}
+
+/// One open session's step of the sweep. An error here is that driver's
+/// alone: the caller logs it and moves on to the next session.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_session(
+    db: &Database,
+    pool: &DriverPoolManager,
+    grace: Duration,
+    now: DateTime<Utc>,
+    session: &SessionRow,
+    interval: Option<&IntervalRow>,
+    seen: DateTime<Utc>,
+    ride_statuses: &[RideStatusRow],
+    active_rides: &[RideStatusRow],
+    sweep: &mut Sweep,
+) -> Result<(), AppError> {
+    let driver_id = session.driver_id.as_str();
+    let quiet_for = now - seen;
+    match interval.map(|i| (i, i.ride_request_id.as_deref())) {
+        Some((interval, Some(ride_id))) => {
+            let ride = ride_statuses.iter().find(|r| r.id == ride_id);
+            let ended = ride.and_then(|ride| {
+                let status = ride.status().ok()?;
+                let moved_on = ride.driver_id != driver_id
+                    || !RideRequestStatus::ON_TRIP.contains(&status);
+                (moved_on && now - ride.updated_at.to_utc() > SETTLE).then(
+                    || {
+                        let outcome = if status == RideRequestStatus::Completed
+                        {
+                            RideOutcome::Completed
+                        } else {
+                            RideOutcome::Canceled
+                        };
+                        (outcome, ride.updated_at.to_utc())
+                    },
+                )
+            });
+            if let Some((outcome, at)) = ended {
+                warn!(
+                    tag = "online_time",
+                    driver_id,
+                    ride_id,
+                    "ride ended without its end being tracked; reconciling"
+                );
+                let result = db
+                    .tracking_ride_ended(
                         driver_id,
                         ride_id,
-                        "ride ended without its end being tracked; reconciling"
-                    );
-                    let result = db
-                        .tracking_ride_ended(
-                            driver_id,
-                            ride_id,
-                            outcome,
-                            At::inferred(at),
-                        )
-                        .await?;
-                    if !result.stay_online
-                        && let Err(err) = pool.remove_driver(driver_id).await
-                    {
-                        error!(tag = "online_time", driver_id, error = ?err, "failed to remove driver from pool");
-                    }
-                    sweep.reconciled += 1;
-                    continue;
+                        outcome,
+                        At::inferred(at),
+                    )
+                    .await?;
+                if !result.stay_online
+                    && let Err(err) = pool.remove_driver(driver_id).await
+                {
+                    error!(tag = "online_time", driver_id, error = ?err, "failed to remove driver from pool");
                 }
-                let quiet = quiet_for > PRESENCE_WINDOW;
-                if quiet && interval.gap_detected_at.is_none() {
-                    db.tracking_set_gap(interval.id, Some(now)).await?;
-                    sweep.gaps_flagged += 1;
-                } else if !quiet && interval.gap_detected_at.is_some() {
-                    db.tracking_set_gap(interval.id, None).await?;
-                    sweep.gaps_cleared += 1;
-                }
+                sweep.reconciled += 1;
+                return Ok(());
             }
-            _ => {
-                let held =
-                    active_rides.iter().find(|r| r.driver_id == driver_id);
-                let target = held.and_then(|ride| {
-                    let state = Activity::for_ride_status(ride.status().ok()?)?;
-                    (now - ride.updated_at.to_utc() > SETTLE)
-                        .then_some((ride, state))
-                });
-                if let Some((ride, state)) = target {
-                    warn!(
-                        tag = "online_time",
-                        driver_id,
-                        ride_id = ride.id,
-                        "driver holds a ride the tracking missed; reconciling"
-                    );
-                    db.tracking_ride_progress(
+            let quiet = quiet_for > PRESENCE_WINDOW;
+            if quiet && interval.gap_detected_at.is_none() {
+                db.tracking_set_gap(interval.id, Some(now)).await?;
+                sweep.gaps_flagged += 1;
+            } else if !quiet && interval.gap_detected_at.is_some() {
+                db.tracking_set_gap(interval.id, None).await?;
+                sweep.gaps_cleared += 1;
+            }
+        }
+        _ => {
+            let held = active_rides.iter().find(|r| r.driver_id == driver_id);
+            let target = held.and_then(|ride| {
+                let state = Activity::for_ride_status(ride.status().ok()?)?;
+                (now - ride.updated_at.to_utc() > SETTLE)
+                    .then_some((ride, state))
+            });
+            if let Some((ride, state)) = target {
+                let progress = db
+                    .tracking_ride_progress(
                         driver_id,
                         &ride.id,
                         state,
                         At::inferred(ride.updated_at.to_utc()),
                     )
                     .await?;
-                    sweep.reconciled += 1;
-                    continue;
-                }
-                if quiet_for > grace
-                    && db.tracking_close_stale(&session.id, seen).await?
-                {
-                    info!(
+                if let Progress::Advance { .. } = progress {
+                    warn!(
                         tag = "online_time",
                         driver_id,
-                        last_seen = %seen,
-                        "no pings past the grace period; session ended"
+                        ride_id = ride.id,
+                        "driver holds a ride the tracking missed; reconciled"
                     );
-                    if let Err(err) = pool.remove_driver(driver_id).await {
-                        error!(tag = "online_time", driver_id, error = ?err, "failed to remove stale driver from pool");
-                    }
-                    sweep.stale_closed += 1;
+                    sweep.reconciled += 1;
+                    return Ok(());
                 }
+                // Already recorded and closed: the ride's status is stale,
+                // not a ride in progress. The driver is AVAILABLE as far as
+                // the tracking goes, so a silent session still ends below.
+            }
+            if quiet_for > grace
+                && db.tracking_close_stale(&session.id, seen).await?
+            {
+                info!(
+                    tag = "online_time",
+                    driver_id,
+                    last_seen = %seen,
+                    "no pings past the grace period; session ended"
+                );
+                if let Err(err) = pool.remove_driver(driver_id).await {
+                    error!(tag = "online_time", driver_id, error = ?err, "failed to remove stale driver from pool");
+                }
+                sweep.stale_closed += 1;
             }
         }
     }
-    Ok(sweep)
+    Ok(())
 }
