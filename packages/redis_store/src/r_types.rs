@@ -64,8 +64,20 @@ pub enum AppError {
     ValidationError(String),
     #[error("Lock contention: resource is busy")]
     LockContention,
+    /// The request was valid but the resource is no longer in a state that
+    /// allows it — typically a second actor got there first. Distinct from
+    /// `LockContention`, which means "try again"; this one means "reload, the
+    /// world moved".
+    #[error("Conflict: {0}")]
+    Conflict(String),
     #[error("Unauthorized: {0}")]
     Unauthorized(String),
+    /// Authenticated, but not permitted — distinct from `Unauthorized`, which
+    /// means "your credentials are the problem". A driver whose account is
+    /// deactivated or suspended holds a perfectly valid token; re-authenticating
+    /// would not help them, and a 401 would tell the client otherwise.
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
     #[error("Gone: {0}")]
     Gone(String),
     /// Returned by the rate limiter when a request exceeds its policy.
@@ -86,15 +98,31 @@ impl IntoResponse for AppError {
             }
             AppError::ValidationError(msg) => (StatusCode::BAD_REQUEST, msg),
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            AppError::DatabaseError(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Database error".to_string(),
-            ),
+            // The client is told nothing beyond "Database error" — schema
+            // names, constraint names and connection strings are not theirs to
+            // see. But the detail has to survive SOMEWHERE, or an operator
+            // staring at a 500 has no way to find out what broke: the message
+            // was previously constructed and then dropped on the floor here,
+            // leaving the real cause in neither the response nor the log.
+            AppError::DatabaseError(detail) => {
+                tracing::error!(
+                    tag = "database_error",
+                    detail = %detail,
+                    "Request failed with a database error (client sees only \
+                     'Database error')"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database error".to_string(),
+                )
+            }
             AppError::LockContention => (
                 StatusCode::CONFLICT,
                 "Resource is busy, try again".to_string(),
             ),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, msg),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
             AppError::Gone(msg) => (StatusCode::GONE, msg),
             AppError::TooManyRequests {
                 key,
@@ -171,4 +199,70 @@ pub struct LocationEvent {
     pub accuracy: f32,
     pub speed: i32,
     pub bearing: f32,
+}
+
+#[cfg(test)]
+mod error_response_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use tracing_test::traced_test;
+
+    async fn body_of(err: AppError) -> (StatusCode, String) {
+        let resp = err.into_response();
+        let status = resp.status();
+        let bytes =
+            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    /// A database error must be opaque to the client and legible to the
+    /// operator. Both halves matter and they pull in opposite directions.
+    ///
+    /// Regression guard for a real incident: an admin creating a promotion saw
+    /// `core admin 500: Database error` and had no way to find out what broke,
+    /// because the detail was constructed and then discarded here — surviving
+    /// in neither the response nor the log.
+    #[traced_test]
+    #[tokio::test]
+    async fn database_error_is_opaque_to_client_but_logged_for_operator() {
+        const DETAIL: &str = "duplicate key value violates unique constraint \"promotions_code_key\"";
+
+        let (status, body) =
+            body_of(AppError::DatabaseError(DETAIL.to_string())).await;
+
+        // No table, no constraint name — nothing to probe the schema with.
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, "Database error");
+        assert!(
+            !body.contains("promotions_code_key"),
+            "schema detail leaked to the client: {body}"
+        );
+
+        // ...but recoverable from the log, or the 500 is undiagnosable.
+        assert!(
+            logs_contain("promotions_code_key"),
+            "the database error detail never reached the log"
+        );
+        assert!(
+            logs_contain("database_error"),
+            "expected the database_error tag for log filtering"
+        );
+    }
+
+    /// The caller-facing variants DO forward their message: they describe the
+    /// caller's own request, not our internals.
+    #[tokio::test]
+    async fn caller_facing_errors_still_explain_themselves() {
+        let (status, body) = body_of(AppError::ValidationError(
+            "valid_until must be after valid_from".into(),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "valid_until must be after valid_from");
+
+        let (status, body) =
+            body_of(AppError::NotFound("Promotion not found".into())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, "Promotion not found");
+    }
 }

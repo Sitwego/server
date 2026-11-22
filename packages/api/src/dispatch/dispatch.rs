@@ -331,6 +331,34 @@ impl DriverPoolManager {
         })
     }
 
+    /// The subset of `driver_ids` that are online, paired with whether each is
+    /// holding an offer (inflight) rather than waiting in the pool. Cooldown
+    /// needs no check, it only ever holds drivers that are also in the pool.
+    pub async fn online_members(
+        &self,
+        driver_ids: &[String],
+    ) -> Result<Vec<(String, bool)>, RedisError> {
+        if driver_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pipeline = self.redis.pool.next().pipeline();
+        for id in driver_ids {
+            let _: () = pipeline.zscore(&self.pool_key, id.as_str()).await?;
+            let _: () =
+                pipeline.zscore(&self.inflight_key, id.as_str()).await?;
+        }
+        let scores: Vec<Option<f64>> = pipeline.all().await?;
+        Ok(driver_ids
+            .iter()
+            .zip(scores.chunks(2))
+            .filter_map(|(id, pair)| match pair {
+                [_, Some(_)] => Some((id.clone(), true)),
+                [Some(_), None] => Some((id.clone(), false)),
+                _ => None,
+            })
+            .collect())
+    }
+
     pub async fn try_acquire_driver(
         &self,
         args: &[String],

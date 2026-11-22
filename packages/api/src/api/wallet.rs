@@ -1,9 +1,12 @@
 //! Driver cash wallet (driver-facing read endpoints).
 //!
-//! Cash referral rewards land here (see `queries::wallet::credit_wallet`),
-//! so the driver needs a way to see the balance and the ledger:
-//!   * `GET /driver/wallet`              — current balance.
-//!   * `GET /driver/wallet/transactions` — paginated ledger, newest first.
+//! Cash referral rewards and the platform's share of discounted rides land
+//! here (see `queries::wallet::credit_wallet`), so the driver needs a way to
+//! see the balance, the ledger, and what the money was for:
+//!   * `GET /driver/wallet`                   — current balance.
+//!   * `GET /driver/wallet/transactions`      — paginated ledger, newest first.
+//!   * `GET /driver/wallet/discounted-rides`  — the discounted rides behind it,
+//!     each marked with whether its share has reached the driver yet.
 
 use std::sync::Arc;
 
@@ -13,7 +16,12 @@ use sea_orm::prelude::Decimal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    APIContext, queries::wallet::WalletQueries, schemas::wallet_transactions,
+    APIContext,
+    queries::{
+        promotion_credits::{DiscountedRidesReport, DriverCreditQueries},
+        wallet::WalletQueries,
+    },
+    schemas::wallet_transactions,
 };
 
 #[derive(Debug, Serialize)]
@@ -62,4 +70,24 @@ pub async fn get_wallet_transactions(
         .await
         .map_err(|e| AppError::InternalError(e.to_string()))?;
     Ok(Json(txns))
+}
+
+/// `GET /driver/wallet/discounted-rides?limit=&offset=`
+///
+/// Every ride the authenticated driver drove at a discounted fare, newest
+/// first, each carrying whether Sitwego's share has reached them yet — plus
+/// counts over the driver's whole history, not just the page.
+///
+/// The list keeps rides that have already been withdrawn. A driver who cashes
+/// out should not watch the record of what the money was for disappear with it.
+pub async fn get_discounted_rides(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(profile_id): Extension<String>,
+    Query(q): Query<LedgerQuery>,
+) -> Result<Json<DiscountedRidesReport>, AppError> {
+    let limit = q.limit.unwrap_or(20).min(100);
+    let offset = q.offset.unwrap_or(0);
+    let report =
+        ctx.db.get_discounted_rides(&profile_id, limit, offset).await?;
+    Ok(Json(report))
 }

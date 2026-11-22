@@ -28,3 +28,7 @@ shared_macro = { workspace = true }
 chrono.workspace = true
 uuid.workspace = true
 socket2.workspace = true
+[dev-dependencies]
+# Captures this crate's tracing events so a test can assert that an error
+# deliberately hidden from the client still reaches the operator's log.
+tracing-test = "0.2.5"

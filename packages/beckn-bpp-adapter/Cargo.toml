@@ -8,6 +8,10 @@ default-run = "beckn-bpp-adapter"
 # discoverable and bookable over an open Beckn mobility network. It NEVER
 # modifies the dispatch core (`api` crate); in later steps it calls into it.
 
+# Opts this crate into [workspace.lints] in the root Cargo.toml.
+[lints]
+workspace = true
+
 [[bin]]
 name = "beckn-bpp-adapter"
 path = "src/main.rs"

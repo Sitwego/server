@@ -12,6 +12,7 @@ use utils::http_reqwest::{Method, ReqwClient};
 
 use crate::{
     MpesaResult,
+    mpesa::b2c::{B2c, B2cBuilder},
     mpesa::stk_push::{StkPush, StkPushBuilder},
     mpesa::transaction_status::{TransactionStatus, TransactionStatusBuilder},
 };
@@ -116,6 +117,12 @@ impl MpesaInstance {
 
     pub fn transaction_status(&self) -> TransactionStatusBuilder<'_> {
         TransactionStatus::new(self)
+    }
+
+    /// Money OUT, to a customer's phone. See [`crate::mpesa::b2c`] — the ACK is
+    /// not a payment, only the `ResultURL` callback is.
+    pub fn b2c(&self) -> B2cBuilder<'_> {
+        B2c::new(self)
     }
 
     /// Builds the `SecurityCredential` required by the APIs that authenticate an

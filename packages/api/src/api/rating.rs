@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use axum::{Extension, Json, extract::Path, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::{Path, Query},
+    http::StatusCode,
+};
 use redis_store::r_types::AppError;
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +14,9 @@ use crate::{
     APIContext,
     queries::{
         rating::{
-            CreateRateData, CreateRiderRateData, DriverRating,
-            DriverRatingSummary, RatingSummaryData, RiderRating,
+            CreateRateData, CreateRiderRateData, DriverPerformance,
+            DriverRating, DriverRatingSummary, DriverReviewsPage,
+            RatingSummaryData, RiderRating,
         },
         ride::RideQueries,
     },
@@ -53,6 +58,42 @@ pub async fn get_rating_summary(
         .await?
         .ok_or_else(|| AppError::NotFound("Driver not found".to_string()))
         .map(Json)
+}
+
+/// `GET /driver/performance`
+///
+/// The authenticated driver's own performance: acceptance and cancellation
+/// rates with the counts behind them, completed rides, and the rating
+/// overview. Reviews are paged separately by `GET /driver/reviews`.
+pub async fn get_driver_performance(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(driver_id): Extension<String>,
+) -> Result<Json<DriverPerformance>, AppError> {
+    ctx.db
+        .get_driver_performance(&driver_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Driver not found".to_string()))
+        .map(Json)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewsQuery {
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
+
+/// `GET /driver/reviews?limit=&offset=`
+///
+/// The authenticated driver's reviews, newest first, with masked rider names.
+pub async fn get_driver_reviews(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(driver_id): Extension<String>,
+    Query(q): Query<ReviewsQuery>,
+) -> Result<Json<DriverReviewsPage>, AppError> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0);
+    let page = ctx.db.get_driver_reviews(&driver_id, limit, offset).await?;
+    Ok(Json(page))
 }
 
 pub async fn rate_driver(

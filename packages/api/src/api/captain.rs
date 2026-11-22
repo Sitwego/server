@@ -18,7 +18,8 @@ use crate::{
     api_responses::responces::Response,
     auth_token::Claims,
     queries::{
-        bussines::{SubscriptionStatus, SubscriptionsPlans},
+        bussines::{SubscriptionStatusResponse, SubscriptionsPlans},
+        driver_stats::{acceptance_rate, cancellation_rate},
         drivers::{
             DriverCategorySelection, DriverQueries, DriverVehicleAndCategories,
         },
@@ -49,7 +50,9 @@ pub async fn set_driver_photo(
             &body.photo_encrypted_key,
         )
         .await
-        .map_err(|err| AppError::InternalError(err.to_string()))?;
+        // Shares the documents mapping so a refused photo reads as a 409 with
+        // its reason, exactly like a refused document.
+        .map_err(crate::api::docs::document_write_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -117,6 +120,16 @@ pub async fn get_driver_simple_profile(
                 rating: profile.rating.map(round_to_2_decimal_places),
                 total_earnings: profile.total_earnings,
                 total_rides: profile.total_rides,
+                acceptance_rate: acceptance_rate(
+                    profile.offers_accepted.unwrap_or(0),
+                    profile.offers_received.unwrap_or(0),
+                )
+                .map(round_to_2_decimal_places),
+                cancellation_rate: cancellation_rate(
+                    profile.accepted_rides_cancelled.unwrap_or(0),
+                    profile.offers_accepted.unwrap_or(0),
+                )
+                .map(round_to_2_decimal_places),
                 activated: profile.activated,
                 amount_due: profile.amount_due,
                 is_plan_active: profile.is_plan_active,
@@ -138,7 +151,7 @@ pub async fn get_driver_simple_profile(
 pub async fn get_driver_subscription_status(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(driver_id): Extension<String>,
-) -> Result<Result<Response<SubscriptionStatus>>, AppError> {
+) -> Result<Result<Response<SubscriptionStatusResponse>>, AppError> {
     let status = ctx.db.get_driver_subscription_status(&driver_id).await?;
 
     match status {
@@ -168,20 +181,47 @@ pub async fn login_driver(
     Extension(ctx): Extension<Arc<APIContext>>,
     Json(body): Json<LoginData>,
 ) -> Result<Response<DriverLoginResponse>, AppError> {
-    let login_resp = ctx
-        .db
-        .login_driver(
-            &body.phone_number,
-            body.device_id.as_deref(),
-            &body.password,
-        )
-        .await?;
+    let login_resp =
+        ctx.db.login_driver(&body.phone_number, &body.password).await?;
 
     if login_resp.is_none() {
         return Ok(Response::OK(DriverLoginResponse {
             token: None,
             profile_id: None,
         }));
+    }
+
+    // Stage 1 of DEVICE_IDENTITY: note the handset, observe nothing else.
+    //
+    // Deliberately after the credential check, so an unauthenticated caller
+    // cannot write a hash onto someone else's account by guessing a phone
+    // number, and deliberately best-effort: a driver's day of earnings must
+    // never depend on this working. A failure here is a gap in a dataset, and
+    // is traded for a login that succeeds every time.
+    //
+    // The raw identifier stops here. `record_device_hash` takes bytes, so the
+    // value from the wire cannot reach the database layer, and it is never
+    // logged -- only whether one arrived.
+    if let (Some(pepper), Some(device_id)) = (
+        ctx.config.device_hash_pepper_bytes(),
+        body.device_id.as_deref().map(str::trim).filter(|d| !d.is_empty()),
+    ) {
+        let driver_id =
+            login_resp.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+        let hash = utils::hashing_algo::device_hash(&pepper, device_id);
+        if let Err(e) = crate::queries::device_identity::record_device_hash(
+            ctx.db.conn(),
+            &driver_id,
+            &hash,
+        )
+        .await
+        {
+            tracing::warn!(
+                driver_id,
+                "tag=device_hash_write_failed failed to record device hash: \
+                 {e:?}"
+            );
+        }
     }
 
     let token = Claims::create_token(
@@ -224,6 +264,37 @@ pub async fn logout_driver(
     Extension(driver_id): Extension<String>,
 ) -> Result<StatusCode, AppError> {
     ctx.db.logout_driver(&driver_id).await?;
+
+    // A logged-out driver cannot answer offers, so they leave dispatch too.
+    if let Err(e) = ctx.driver_pool_manager.remove_driver(&driver_id).await {
+        error!("tag=logout_pool_remove_failed driver_id={driver_id}: {e:?}");
+    }
+    crate::online_time::track::went_offline(
+        &ctx,
+        &driver_id,
+        crate::online_time::SessionEnd::Logout,
+    )
+    .await;
+
+    // Make logging out mean it. The token is valid for 90 days and carries no
+    // server-side state, so before this a "logged out" driver's token kept
+    // working for the rest of its life — which matters most on a handset that
+    // gets shared, sold, or handed back.
+    //
+    // Not fatal: the driver has already been signed out on their own device, so
+    // failing the request would tell them logout did not work when the visible
+    // half of it did.
+    if let Err(e) = crate::queries::session_revocation::revoke_sessions(
+        &ctx.db, &ctx.redis, &driver_id,
+    )
+    .await
+    {
+        error!(
+            "tag=revoke_on_logout_failed driver_id={driver_id} \
+             (their token remains valid until it expires): {e:?}"
+        );
+    }
+
     Ok(StatusCode::OK)
 }
 
@@ -281,6 +352,12 @@ pub struct DriverSimpleProfileResponse {
     pub rating: Option<f64>,
     pub total_earnings: Option<f64>,
     pub total_rides: Option<i32>,
+    /// Percentage of received offers the driver accepted; `null` until they
+    /// have received one.
+    pub acceptance_rate: Option<f64>,
+    /// Percentage of accepted rides the driver cancelled; `null` until they
+    /// have accepted one.
+    pub cancellation_rate: Option<f64>,
     pub activated: Option<bool>,
     pub amount_due: Option<Decimal>,
     pub is_plan_active: Option<bool>,

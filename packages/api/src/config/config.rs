@@ -60,6 +60,7 @@ pub struct Config {
     /// always wins.
     #[serde(default)]
     pub admin_bind_addr: Option<String>,
+    /// Defaults to 8091 — see [`default_admin_port`] for why it is not 8081.
     #[serde(default = "default_admin_port")]
     pub admin_port: u16,
     #[serde(default)]
@@ -95,14 +96,191 @@ pub struct Config {
     /// Individual templates may override it.
     #[serde(default = "default_email_from")]
     pub email_from: String,
+    /// Master switch for the ride-discount subsystem. Off by default so the
+    /// code can ship dark: with this false the rider endpoints are not routed,
+    /// booking ignores any `promotion_code`, and the reservation reaper does
+    /// not run. Turn it on only after a real end-to-end ride has been verified
+    /// to credit the driver the FULL fare (see docs/promotions.md).
+    #[serde(default)]
+    pub promotions_enabled: bool,
+    /// How long a reservation may sit unresolved before the reaper releases it
+    /// and returns its budget to the campaign.
+    #[serde(default = "default_reservation_ttl_minutes")]
+    pub promotion_reservation_ttl_minutes: i64,
+    /// Ceiling on how far the settled discount may exceed the reserved
+    /// estimate, as a percentage of that estimate. A fare that moves after
+    /// booking (detour, waiting time) legitimately moves the discount, but an
+    /// anomalous fare must not be able to drain a campaign budget in one ride;
+    /// beyond this the discount is clamped back to the estimate and a warning
+    /// is emitted.
+    #[serde(default = "default_discount_variance_percent")]
+    pub promotion_variance_tolerance_percent: i64,
+    /// Master switch for driver wallet withdrawals (M-Pesa B2C). Deliberately
+    /// separate from `promotions_enabled`: promotion credits can accrue in
+    /// wallets long before the payout rail is live, and once it is, a Safaricom
+    /// problem should be a withdrawal outage rather than a ride outage.
+    #[serde(default)]
+    pub payouts_enabled: bool,
+    /// Master switch for safety incidents: the rider's "Alert Sitwego Safety"
+    /// reaching a person on call. Off, the rider endpoints 404 and the
+    /// escalator does not run. Whether the APP promises riders that an alert
+    /// reached someone is a separate, later switch: `safety_config.enabled`,
+    /// flipped from the dashboard once the on-call rota is live.
+    #[serde(default)]
+    pub safety_incidents_enabled: bool,
+    /// Base URL of the admin dashboard, for the link in on-call pages.
+    #[serde(default = "default_safety_admin_url")]
+    pub safety_admin_url: String,
+    /// How on-call is paged, comma-separated: `call` (a Twilio voice call
+    /// reading the alert out) and/or `sms`. Default both; each person gets
+    /// every channel and the page counts if any got through.
+    #[serde(default = "default_safety_page_channels")]
+    pub safety_page_channels: String,
+    /// Which SMS provider pages on-call: `twilio` (default, reusing the
+    /// account that already sends OTPs) or `africastalking`.
+    #[serde(default)]
+    pub safety_sms_provider: SafetySmsProvider,
+    /// The Twilio number (E.164) or messaging service SID pages are sent
+    /// from. Required when the provider is Twilio.
+    #[serde(default)]
+    pub twilio_from_number: Option<String>,
+    /// Africa's Talking credentials (`AT_USERNAME`, `AT_API_KEY`), used to
+    /// page on-call when `SAFETY_SMS_PROVIDER=africastalking`.
+    #[serde(default)]
+    pub at_username: Option<String>,
+    #[serde(default)]
+    pub at_api_key: Option<String>,
+    /// Overrides the sender for safety pages: an alphanumeric sender id or
+    /// short code. Omitted, Twilio sends from `TWILIO_FROM_NUMBER` and Africa's
+    /// Talking from its shared short code.
+    #[serde(default)]
+    pub safety_sms_sender_id: Option<String>,
+    /// Smallest withdrawal in whole KES. Exists because every B2C call carries
+    /// a Safaricom fee, so a floor keeps a KES 20 withdrawal from costing a
+    /// meaningful fraction of itself.
+    #[serde(default = "default_payout_min_kes")]
+    pub payout_min_kes: i64,
+    /// Rolling 24-hour withdrawal ceiling per driver, in whole KES. A blast
+    /// radius limit: if an account is ever compromised, this caps what can
+    /// leave before anyone notices.
+    #[serde(default = "default_payout_daily_cap_kes")]
+    pub payout_daily_cap_kes: i64,
+    /// Unguessable path segment on the B2C result/timeout callbacks.
+    ///
+    /// M-Pesa callbacks carry no signature, so the URL is the only secret. This
+    /// matters far more for money OUT than for the existing STK collection
+    /// callback: a forged "failed" would reverse a wallet debit and let the
+    /// payout be re-sent, and a forged "success" would mark an unpaid
+    /// withdrawal as delivered. Empty disables the callback routes entirely.
+    #[serde(default)]
+    pub mpesa_b2c_callback_token: String,
+    /// Unguessable path segment on the STK collection callback
+    /// (`/mpesa/callback/{token}`). Same reasoning as the B2C token: a forged
+    /// success callback would clear a driver's subscription debt for nothing.
+    /// Empty refuses to send prompts at all rather than send them unprotected.
+    #[serde(default)]
+    pub mpesa_stk_callback_token: String,
+    /// The rider app's Firebase project (`project_id` in its
+    /// google-services.json). Rider ID tokens must be issued for it.
+    #[serde(default)]
+    pub firebase_project_id: String,
+    /// Whether `/login-customer` demands a Firebase ID token proving the
+    /// phone number: `off`, `shadow` (verify and log, never refuse — the
+    /// default, for while app builds without the token are still in use) or
+    /// `enforce`. Unrecognised values fall back to `shadow`.
+    #[serde(default)]
+    pub rider_login_proof_mode: String,
+    /// Ceiling, in whole KES, on each driver-entered surcharge other than the
+    /// waiting charge (`toll`, `extra_dx`, `fuel_surcharge` — the driver app
+    /// currently always sends 0 for these), and on the waiting charge when
+    /// the server has no record of the driver's arrival to time it from.
+    #[serde(default = "default_max_surcharge_kes")]
+    pub max_surcharge_kes: i32,
+    /// How long a payout may sit unresolved before the reconciliation job
+    /// queries M-Pesa for its real outcome.
+    #[serde(default = "default_payout_stale_minutes")]
+    pub payout_stale_after_minutes: i64,
+    /// Whether an inactive or suspended driver is actually stopped from
+    /// working, as opposed to merely logged.
+    ///
+    /// Off by default, and that default is load-bearing. `is_plan_active` was
+    /// added as `BOOLEAN DEFAULT FALSE`, which backfilled every subscription
+    /// that already existed — so drivers who predate that migration read as
+    /// suspended while working perfectly well today. Turning this on without
+    /// first checking how many of those there are would stop them earning all
+    /// at once. See `docs/driver-eligibility.md`.
+    #[serde(default)]
+    pub driver_eligibility_enforced: bool,
+    /// How long an AVAILABLE driver's pings may be missing before the
+    /// online-session reaper ends their session and takes them out of
+    /// dispatch. Comfortably longer than a tunnel or a dead zone, and short
+    /// enough that a phone that died does not keep earning "available" time.
+    /// A driver on a ride is never ended this way; their gap is flagged.
+    #[serde(default = "default_online_session_grace_secs")]
+    pub online_session_grace_secs: i64,
+    /// Chat content is personal data (Kenya Data Protection Act): a ride's
+    /// conversation is deleted this many days after it closed. See
+    /// docs/ride-chat/RUNBOOK.md.
+    #[serde(default = "default_chat_retention_days")]
+    pub chat_retention_days: i64,
+    /// Server-side kill switch for in-ride chat. Off by default: the backend
+    /// ships dark. When off, chat sockets are closed with 1013 and the ride
+    /// payloads report `chat_available: false`.
+    #[serde(default)]
+    pub ride_chat_enabled: bool,
+    /// How long after a ride ends its participants may still read the chat.
+    #[serde(default = "default_chat_readonly_window_hours")]
+    pub chat_readonly_window_hours: i64,
+    /// Share of rides (0-100, by ride id) that offer chat while it rolls out.
+    #[serde(default = "default_chat_rollout_percent")]
+    pub chat_rollout_percent: u8,
+    /// Oldest captain-app version that can chat. Empty: any build that
+    /// reports a version (builds from before chat never do).
+    #[serde(default)]
+    pub chat_min_version_captain: String,
+    /// Oldest customer-app version that can chat; empty as above.
+    #[serde(default)]
+    pub chat_min_version_customer: String,
+    /// Oldest driver-app version that understands `RIDE_REQUEST_CANCELLED`.
+    /// Empty (the default) sends it to nobody: older builds show any
+    /// notification as an offer, so the notice must be switched on only once
+    /// the build that handles it is live.
+    #[serde(default)]
+    pub ride_cancel_notice_min_version_captain: String,
+    /// What happens when a driver is activated from a handset another
+    /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
+    ///
+    /// Defaults to `shadow` — detect and record, activate anyway — because that
+    /// is exactly what Stage 1 already did. Deploying the enforcement code must
+    /// not start refusing drivers on its own; `enforce` requires a deliberate
+    /// flip against a Stage 2 finding. `off` stops detection altogether and
+    /// with it the dataset Stage 2 reads, so it is a kill switch rather than a
+    /// resting state. See `docs/device-identity.md`.
+    #[serde(default)]
+    pub device_enforcement_mode: String,
+    /// Server-side key for device-identifier hashing, as 64 hex characters
+    /// (32 bytes). Empty disables device hashing entirely.
+    ///
+    /// This value must never reach a device. It is what makes the stored hash
+    /// useless to anyone holding the database but not the server secret — an
+    /// unkeyed hash of an Android SSAID is brute-forceable in its entirety.
+    ///
+    /// NEVER ROTATE IT. Rotation does not re-key the stored hashes, it silently
+    /// invalidates all of them and resets the dataset while appearing to
+    /// succeed. See `utils::hashing_algo::device_hash`.
+    #[serde(default)]
+    pub device_hash_pepper: String,
 }
 
 fn default_email_from() -> String {
     "Sit We Go <no-reply@sitwego.com>".to_string()
 }
 
+/// 8091, deliberately NOT 8081: React Native's Metro bundler claims 8081 by
+/// default, so a developer running the rider or driver app alongside the core
+/// would have the two silently fight over the port.
 fn default_admin_port() -> u16 {
-    8081
+    8091
 }
 
 fn default_referral_reward_type() -> String {
@@ -113,6 +291,68 @@ fn default_referral_reward_value() -> f64 {
     100.0
 }
 
+fn default_reservation_ttl_minutes() -> i64 {
+    30
+}
+
+fn default_online_session_grace_secs() -> i64 {
+    300
+}
+
+fn default_chat_retention_days() -> i64 {
+    90
+}
+
+fn default_chat_readonly_window_hours() -> i64 {
+    24
+}
+
+fn default_chat_rollout_percent() -> u8 {
+    100
+}
+
+/// The SMS provider used to page the safety on-call rota.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SafetySmsProvider {
+    #[default]
+    Twilio,
+    #[serde(alias = "africas_talking", alias = "at")]
+    AfricasTalking,
+}
+
+fn default_safety_page_channels() -> String {
+    "call,sms".to_string()
+}
+
+fn default_safety_admin_url() -> String {
+    "http://localhost:3000".to_string()
+}
+
+fn default_discount_variance_percent() -> i64 {
+    50
+}
+
+/// KES 100. Roughly two discounted rides' worth of credit, so a driver is not
+/// making trips to withdraw amounts smaller than the transaction costs.
+fn default_payout_min_kes() -> i64 {
+    100
+}
+
+fn default_payout_daily_cap_kes() -> i64 {
+    20_000
+}
+
+/// Safaricom's own queue timeout is minutes, not seconds; ten leaves room for a
+/// slow result callback before we go asking.
+fn default_payout_stale_minutes() -> i64 {
+    10
+}
+
+fn default_max_surcharge_kes() -> i32 {
+    500
+}
+
 impl Config {
     pub fn is_dev(&self) -> bool {
         matches!(self.app_env.as_str(), "dev" | "development" | "local")
@@ -121,6 +361,16 @@ impl Config {
     /// Whether outbound email is configured (a Resend key is present).
     pub fn email_enabled(&self) -> bool {
         !self.resend_api_key.trim().is_empty()
+    }
+
+    /// The device-hash pepper as raw bytes, or `None` when device hashing is
+    /// switched off or misconfigured.
+    ///
+    /// A malformed pepper returns `None` rather than panicking at boot: this
+    /// feature only collects data for a later decision, and refusing to start
+    /// the whole API over it would trade an outage for a gap in a log.
+    pub fn device_hash_pepper_bytes(&self) -> Option<Vec<u8>> {
+        decode_pepper(&self.device_hash_pepper)
     }
 
     /// Resolve the interface the admin plane should bind to.
@@ -169,5 +419,85 @@ impl Config {
             self.aws_secret_access_key.clone(),
             None,
         )
+    }
+}
+
+/// Decodes the device-hash pepper from its hex configuration form.
+///
+/// Returns `None` for "switched off" (empty) and for "misconfigured"
+/// (unparseable, or too short to be a real key) alike. Both mean the same thing
+/// operationally — no hashing happens — and neither is worth refusing to boot
+/// over: this feature collects data for a decision that has not been made yet,
+/// so trading an outage for a gap in a dataset would be the wrong way round.
+///
+/// A short-but-valid hex string is rejected rather than accepted quietly. HMAC
+/// takes a key of any length, so a two-character pepper would work perfectly
+/// and protect nothing, and the failure would be invisible in every test.
+fn decode_pepper(configured: &str) -> Option<Vec<u8>> {
+    /// 32 bytes, matching `openssl rand -hex 32` in `.env.example`.
+    const MIN_PEPPER_BYTES: usize = 32;
+
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    match hex::decode(configured) {
+        Ok(bytes) if bytes.len() >= MIN_PEPPER_BYTES => Some(bytes),
+        Ok(bytes) => {
+            tracing::warn!(
+                "DEVICE_HASH_PEPPER decodes to {} bytes, which is below the \
+                 {MIN_PEPPER_BYTES}-byte minimum; device hashing is disabled",
+                bytes.len(),
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                "DEVICE_HASH_PEPPER is not valid hex ({e}); device hashing \
+                 is disabled"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod device_pepper_tests {
+    use super::decode_pepper;
+
+    /// The default. Absent configuration must switch the feature off, not
+    /// hash everything under an empty key.
+    #[test]
+    fn empty_is_off() {
+        assert_eq!(decode_pepper(""), None);
+        assert_eq!(decode_pepper("   "), None);
+    }
+
+    #[test]
+    fn a_full_length_hex_pepper_decodes() {
+        let hex = "a".repeat(64);
+        assert_eq!(decode_pepper(&hex), Some(vec![0xaa; 32]));
+    }
+
+    /// Whitespace from a copy-pasted .env line must not silently disable the
+    /// feature.
+    #[test]
+    fn surrounding_whitespace_is_tolerated() {
+        let hex = format!("  {}\n", "b".repeat(64));
+        assert!(decode_pepper(&hex).is_some());
+    }
+
+    /// The dangerous case: valid hex that is far too short. HMAC would accept
+    /// it and the hashes would look completely normal.
+    #[test]
+    fn a_short_pepper_is_refused() {
+        assert_eq!(decode_pepper("abcd"), None);
+        assert_eq!(decode_pepper(&"a".repeat(62)), None);
+    }
+
+    #[test]
+    fn non_hex_is_refused() {
+        assert_eq!(decode_pepper("not-hex-at-all"), None);
+        assert_eq!(decode_pepper(&"z".repeat(64)), None);
     }
 }

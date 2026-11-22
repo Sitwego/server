@@ -1,0 +1,78 @@
+# Workspace-level cargo configuration.
+#
+# Note on profiles: build-profile tuning lives in the workspace `Cargo.toml`
+# (`[profile.dev]` / `[profile.release]`), NOT here. Profile keys set in this
+# file silently override `Cargo.toml`, so keeping them in one place avoids a
+# confusing split where the effective opt-level isn't the one you're reading.
+
+[build]
+# This workspace links ~14 crates against libpq/librdkafka/openssl, and rustc
+# peaks are wide rather than deep. Unbounded parallelism (16 units on the WSL
+# dev box) exhausts its 7.6 GB and the OOM killer takes out rustc mid-codegen,
+# which surfaces as a bogus "signal: 9" build failure. 8 keeps a full build in
+# memory with room for rust-analyzer alongside it.
+#
+# Machine-specific: override per-shell with CARGO_BUILD_JOBS, which wins over
+# this file.
+jobs = 8
+
+# Parallel rustc front end: compiles a single crate across 8 threads, which
+# helps most on the long pole crates (api, sea-orm) that `jobs` alone can't
+# parallelise.
+#
+# REQUIRES NIGHTLY. `-Z` is rejected outright by the stable compiler -- every
+# cargo command fails with "the option `Z` is only accepted on the nightly
+# compiler", and RUSTC_BOOTSTRAP=1 does not bypass it on current toolchains.
+#
+# CI and Docker are unaffected: both set the RUSTFLAGS env var, which replaces
+# this key entirely rather than appending to it.
+#
+# Memory: this multiplies with `jobs` above. 8 jobs x 8 threads is a lot of
+# concurrent rustc work for a 7.6 GB box -- if builds start getting OOM-killed,
+# drop `jobs` to 4 before dropping threads.
+rustflags = ["-Z", "threads=8"]
+
+[alias]
+# `./lint.sh` remains the canonical gate (fmt + clippy, with the per-package
+# and --silent handling CI and hooks rely on). These are shorthands for the
+# inner loop only -- keep them in sync with lint.sh if that script changes.
+lint = "clippy --workspace --all-targets --all-features -- -D warnings"
+fmtc = "fmt --all -- --check"
+c = "check --workspace --all-targets"
+tapi = "test -p api"
+
+[net]
+# Use the git CLI for git dependencies so system credential helpers, SSH agent
+# forwarding and corporate proxies work the same way they do outside cargo.
+# There are no git deps today; this is here so the first one added just works.
+git-fetch-with-cli = true
+
+[registries.crates-io]
+# Default since Rust 1.70, stated explicitly: the sparse index avoids cloning
+# the full crates.io registry, which matters most in Docker/CI cold builds.
+protocol = "sparse"
+
+# ---------------------------------------------------------------------------
+# Faster linking -- DISABLED, see below before enabling.
+# ---------------------------------------------------------------------------
+#
+# Linking is the slowest part of an incremental build here. `mold` (or `lld`)
+# typically cuts it by several seconds per rebuild. It is commented out rather
+# than enabled because this file is committed and applies everywhere:
+#
+#   * This dev box (Ubuntu 20.04) has neither. `mold` is not in focal's repos,
+#     `lld` is (v10) but installing it needs a sudo password.
+#   * The Dockerfile installs clang but no linker -- `cargo chef cook` in the
+#     builder stage would fail with "cannot find -fuse-ld=mold".
+#   * .github/workflows/ci.yml likewise installs neither, so lint-and-build
+#     and test would both break.
+#
+# To turn it on, do all three:
+#   1. locally:    sudo apt-get install -y mold   # or: lld, then -fuse-ld=lld
+#   2. Dockerfile: add `mold \` to the apt-get install list in the chef stage
+#   3. ci.yml:     add `mold \` to both "Install system dependencies" steps
+# then uncomment:
+#
+# [target.x86_64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]

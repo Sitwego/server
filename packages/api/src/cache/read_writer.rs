@@ -9,8 +9,10 @@ use crate::{
     schemas::ride_request::RideRequestStatus,
     types::{DriverLocationCoordinates, Meters, RideNotificationState},
 };
+use fred::prelude::{KeysInterface, SortedSetsInterface};
 use fred::types::{SortOrder, geo::*};
 use redis_store::{RedisConnectionPool, r_types::*};
+use sea_orm::Iterable;
 use std::{future::Future, sync::Arc};
 use tracing::{error, info, warn};
 use utils::collections::FxHashSet;
@@ -220,6 +222,64 @@ pub async fn search_for_nearby_drivers_within_radius(
         }
     }
     Ok(res)
+}
+
+/// Every driver id in the `buckets` most recent location buckets ending at
+/// `bucket_key`, across all vehicle categories.
+pub async fn drivers_in_location_buckets(
+    redis: &RedisConnectionPool,
+    bucket_key: i64,
+    buckets: i64,
+) -> Result<FxHashSet<String>, AppError> {
+    let pipeline = redis.pool.next().pipeline();
+    for category in VehicleCategory::iter() {
+        for idx in 0..buckets {
+            let key = on_driver_location_key(&(bucket_key - idx), &category);
+            let _: () = pipeline
+                .zrange(key, 0, -1, None, false, None, false)
+                .await
+                .map_err(|err| AppError::InternalError(err.to_string()))?;
+        }
+    }
+    let members: Vec<Vec<String>> = pipeline
+        .all()
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+    Ok(members.into_iter().flatten().collect())
+}
+
+/// Each driver's last reported location, `None` where none is cached.
+///
+/// One GET per driver in a pipeline rather than an MGET: the keys carry no
+/// hash tag, so under Redis Cluster they span slots and MGET is refused.
+pub async fn drivers_last_locations(
+    redis: &RedisConnectionPool,
+    driver_ids: &[DriverId],
+) -> Result<Vec<Option<DriverLocation>>, AppError> {
+    if driver_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pipeline = redis.pool.next().pipeline();
+    for id in driver_ids {
+        let _: () = pipeline
+            .get(driver_location_info_key(id.clone()))
+            .await
+            .map_err(|err| AppError::InternalError(err.to_string()))?;
+    }
+    let raw: Vec<Option<String>> = pipeline
+        .all()
+        .await
+        .map_err(|err| AppError::InternalError(err.to_string()))?;
+    raw.into_iter()
+        .map(|json| {
+            json.map(|json| {
+                serde_json::from_str::<DriverLocationIfo>(&json)
+                    .map(|info| info.position_info)
+                    .map_err(|err| AppError::InternalError(err.to_string()))
+            })
+            .transpose()
+        })
+        .collect()
 }
 
 pub async fn get_all_drivers_last_locations(

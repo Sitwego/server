@@ -6,14 +6,18 @@ pub mod customer;
 pub mod docs;
 pub mod driver;
 pub mod nearby_drivers;
+pub mod online_time;
+pub mod payouts;
 pub mod preferences;
 pub mod profile;
+pub mod promotions;
 pub mod provider;
 pub mod rating;
 pub mod referral;
 pub mod ride_fare;
 pub mod ride_request;
 pub mod rides;
+pub mod safety;
 pub mod two_factor;
 pub mod wallet;
 
@@ -61,6 +65,13 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         axum_mw::from_fn_with_state(rl_expensive.clone(), rate_limit);
     let high_freq_layer =
         axum_mw::from_fn_with_state(rl_high_freq.clone(), rate_limit);
+    // Promotion code validation gets its own tight limiter — see
+    // Policy::promo_validation for why it is stricter than `expensive`.
+    let promo_layer = axum_mw::from_fn_with_state(
+        RateLimitState::new(ctx.clone(), Policy::promo_validation())
+            .with_trusted_proxies(ctx.config.parsed_trusted_proxies()),
+        rate_limit,
+    );
 
     Router::new()
         .route(
@@ -161,6 +172,23 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/get-driver-documents/{path_id}",
             get(docs::get_driver_document).layer(user_layer.clone()),
         )
+        // Driver-facing document state. Until these existed the app had no way
+        // to show a driver that a document had been rejected, or why.
+        .route(
+            "/driver/documents",
+            get(docs::get_driver_documents).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/documents/{document_type}/history",
+            get(docs::get_driver_document_history).layer(user_layer.clone()),
+        )
+        // Thumbnails for the documents screen. Placed after the history route
+        // so the literal `image` segment cannot be swallowed by
+        // `{document_type}`.
+        .route(
+            "/driver/documents/{kind}/{doc_id}/image",
+            get(docs::get_driver_document_image).layer(user_layer.clone()),
+        )
         .route(
             "/save-driver-identity-documents/{id_type}",
             post(docs::save_driver_identity_documents)
@@ -198,7 +226,6 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
                 .put(captain::set_driver_categories)
                 .layer(user_layer.clone()),
         )
-        .route("/test-job", post(bs_plans::test_get_bs_plans)) // TODO:: to be romoved in production
         // .route("/track-driver-on-ride-location/:ride_id", get(track_driver_on_ride_location))
         // Payment endpoints — touch external M-Pesa; treat as expensive to
         // bound both our outbound load AND user-side abuse of expensive paths.
@@ -251,6 +278,14 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             get(rating::get_rating_summary).layer(user_layer.clone()),
         )
         .route(
+            "/driver/performance",
+            get(rating::get_driver_performance).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/reviews",
+            get(rating::get_driver_reviews).layer(user_layer.clone()),
+        )
+        .route(
             "/api/customer/profile",
             get(customer::get_customer_profile)
                 .patch(customer::patch_customer_profile)
@@ -273,9 +308,32 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/api/customer/link-google",
             axum::routing::put(customer::link_google).layer(user_layer.clone()),
         )
+        // The caller's current ride, for apps that lost track of it.
+        .route(
+            "/api/rides/active",
+            get(rides::get_active_ride).layer(user_layer.clone()),
+        )
+        // How a ride stands or ended, for an app that missed events.
+        .route(
+            "/api/rides/{ride_id}/status",
+            get(rides::get_ride_status).layer(user_layer.clone()),
+        )
         .route(
             "/api/rides/{ride_id}/fare",
             get(ride_fare::get_current_fare).layer(user_layer.clone()),
+        )
+        // What the driver collects vs what they earn. Driver-only — the rider
+        // reads their own fare from the routes above.
+        .route(
+            "/api/rides/{ride_id}/driver-fare-breakdown",
+            get(rides::get_driver_fare_breakdown).layer(user_layer.clone()),
+        )
+        // What the rider owes and the discount behind it. Rider-only, and the
+        // same underlying split as the driver route above so the two apps
+        // cannot quote different numbers for one ride.
+        .route(
+            "/api/rides/{ride_id}/rider-fare-breakdown",
+            get(rides::get_rider_fare_breakdown).layer(user_layer.clone()),
         )
         .route(
             "/api/rides/{ride_id}/fare/history",
@@ -284,6 +342,45 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/api/rides/{ride_id}/fare/components/{key}",
             get(ride_fare::get_fare_component).layer(user_layer.clone()),
+        )
+        // Rider promotions. Validation is advisory only — the discount is
+        // actually reserved by /send-ride-request.
+        .route(
+            "/api/promotions/validate",
+            post(promotions::validate_promotion).layer(promo_layer),
+        )
+        // The Offers screen. Not code-guessable — it only ever returns
+        // campaigns this rider is already entitled to — so the ordinary user
+        // limiter is enough here.
+        .route(
+            "/api/promotions/available",
+            get(promotions::available_promotions).layer(user_layer.clone()),
+        )
+        // Safety incidents (each handler 404s unless enabled). Raising an
+        // alert is deliberately NOT rate-limited: it must never refuse a
+        // rider with a live ride, and it is idempotent per ride.
+        // Ride chat history. The chat socket itself is public (it
+        // authenticates after the upgrade; see `chat::ws`).
+        .route(
+            "/api/rides/{ride_id}/chat/messages",
+            get(crate::chat::http::list_messages).layer(user_layer.clone()),
+        )
+        .route("/api/safety/incidents", post(safety::create_incident))
+        .route(
+            "/api/safety/incidents/{id}",
+            get(safety::get_incident).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/safety/incidents/{id}/location",
+            post(safety::add_location).layer(high_freq_layer.clone()),
+        )
+        .route(
+            "/api/safety/incidents/{id}/safe",
+            post(safety::mark_safe).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/safety/config",
+            get(safety::rider_config).layer(user_layer.clone()),
         )
         // Driver referral programme + the wallet cash rewards land in.
         .route(
@@ -303,8 +400,34 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             get(wallet::get_wallet).layer(user_layer.clone()),
         )
         .route(
+            "/driver/online-session",
+            get(online_time::get_online_session).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/time-summary",
+            get(online_time::get_time_summary).layer(user_layer.clone()),
+        )
+        .route(
             "/driver/wallet/transactions",
-            get(wallet::get_wallet_transactions).layer(user_layer),
+            get(wallet::get_wallet_transactions).layer(user_layer.clone()),
+        )
+        // What the balance is made of: the discounted rides behind it, and
+        // which of them the driver has actually been paid for.
+        .route(
+            "/driver/wallet/discounted-rides",
+            get(wallet::get_discounted_rides).layer(user_layer.clone()),
+        )
+        // Moving wallet money out to M-Pesa. Note the withdraw route takes no
+        // phone number — the recipient is derived from the driver's own
+        // encrypted profile, because a caller-supplied payout number is a
+        // redirect-funds bug.
+        .route(
+            "/driver/wallet/withdraw",
+            post(payouts::withdraw).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/wallet/payouts",
+            get(payouts::payout_history).layer(user_layer),
         )
 }
 

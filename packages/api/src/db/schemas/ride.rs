@@ -93,6 +93,41 @@ pub struct Model {
     pub is_ride_during_free_trial: bool,
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub ride_extras: Option<serde_json::Value>,
+    /// Pre-discount fare — what the DRIVER earns. NULL on an undiscounted
+    /// ride, where `fare` is already the full amount. Every driver-facing
+    /// surface must read `original_fare.or(fare)`, never `fare` alone: that is
+    /// invariant D1 (see docs/promotions.md).
+    #[sea_orm(column_type = "Decimal(Some((10, 2)))", nullable)]
+    pub original_fare: Option<Decimal>,
+    /// `original_fare - fare`. Always 0 when no promotion applied.
+    #[sea_orm(column_type = "Decimal(Some((10, 2)))", default_value = "0.00")]
+    pub discount_amount: Decimal,
+    #[sea_orm(column_type = "String(StringLen::N(26))", nullable)]
+    pub promotion_id: Option<String>,
+}
+
+impl Model {
+    /// The fare for DRIVER-facing use: earnings rows, receipts, trip summaries
+    /// and push copy. This is invariant D1 — a driver is never paid less
+    /// because a rider used a promotion.
+    ///
+    /// On a discounted ride the rider hands over `fare` (the discounted
+    /// amount) and the difference is paid into the driver's wallet as a
+    /// platform-funded credit, withdrawable to M-Pesa. `original_fare` is NULL
+    /// when no promotion applied, where `fare` is already the full amount.
+    ///
+    /// Every driver-facing surface must call this rather than reading `fare`
+    /// directly; `promotions_settlement.rs` guards it.
+    pub fn driver_fare(&self) -> Option<Decimal> {
+        self.original_fare.or(self.fare)
+    }
+
+    /// The fare for RIDER-facing use: what they are actually charged.
+    /// Named as the counterpart to [`Self::driver_fare`] so a call site has to
+    /// say which of the two it means.
+    pub fn rider_fare(&self) -> Option<Decimal> {
+        self.fare
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

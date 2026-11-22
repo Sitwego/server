@@ -172,7 +172,7 @@
         "header": [],
         "body": {
           "mode": "raw",
-          "raw": "{\r\n     \"from\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.269874566297909,\r\n            \"lon\": 36.60392144129637\r\n        }\r\n    },\r\n    \"to\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.2844653831469248,\r\n            \"lon\": 36.622000257119645\r\n        }\r\n    },\r\n    \"dx\": 200.0,\r\n    \"fare\": 460,\r\n    \"radius\": 2000.0,\r\n    \"vehicle_type\": [\r\n        \"Swift\"\r\n    ]\r\n}",
+          "raw": "{\r\n     \"from\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.269874566297909,\r\n            \"lon\": 36.60392144129637\r\n        }\r\n    },\r\n    \"to\": {\r\n        \"geo_point\": {\r\n            \"lat\": -1.2844653831469248,\r\n            \"lon\": 36.622000257119645\r\n        }\r\n    },\r\n    \"dx\": 200.0,\r\n    \"fare\": 460,\r\n    \"duration\": 10,\r\n    \"radius\": 2000.0,\r\n    \"vehicle_type\": [\r\n        \"Swift\"\r\n    ]\r\n}",
           "options": {
             "raw": {
               "language": "json"
@@ -1449,6 +1449,195 @@
           ]
         },
         "description": "Generated from cURL: curl -X GET \"{{base_url}}/api/rides/:ride_id/fare/history\""
+      },
+      "response": []
+    },
+    {
+      "name": "driver-fare-breakdown D",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{driver}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{local_base_url}}api/rides/:ride_id/driver-fare-breakdown",
+          "host": [
+            "{{local_base_url}}api"
+          ],
+          "path": [
+            "rides",
+            ":ride_id",
+            "driver-fare-breakdown"
+          ],
+          "variable": [
+            {
+              "key": "ride_id",
+              "value": "01KS5BVHVTWSCM5CZAX6KDKS5X"
+            }
+          ]
+        },
+        "description": "What the driver collects in cash vs what they earn. Call this when rendering the collect-cash screen, NOT at accept time: adding a stop reprices the ride and moves both numbers.\n\nDriver-only — the ride's own driver, or 401.\n\nAnswers for every ride. Undiscounted rides report `collect_from_rider == you_earn` with `platform_covers` 0, so the app needs one layout rather than a branch on absence.\n\n```json\n{ \"collect_from_rider\": 350,   // cash the rider hands over\n  \"you_earn\": 400,             // the driver's income (D1)\n  \"platform_covers\": 50,       // paid into the driver wallet\n  \"promotion_id\": \"01J...\",    // absent when full price\n  \"settled\": false }           // true once the ride settled\n```"
+      },
+      "response": []
+    },
+    {
+      "name": "rider-fare-breakdown C",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{customer}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{local_base_url}}api/rides/:ride_id/rider-fare-breakdown",
+          "host": [
+            "{{local_base_url}}api"
+          ],
+          "path": [
+            "rides",
+            ":ride_id",
+            "rider-fare-breakdown"
+          ],
+          "variable": [
+            {
+              "key": "ride_id",
+              "value": "01KS5BVHVTWSCM5CZAX6KDKS5X"
+            }
+          ]
+        },
+        "description": "What the RIDER owes, and the discount behind it. The authority for any screen stating a final amount — above all the rating screen's fare card.\n\nRider-only — the ride's own rider, or 401.\n\nBacked by the same query as `driver-fare-breakdown`, relabelled: `you_pay` here IS `collect_from_rider` there. One calculation, so the two apps cannot quote different numbers with cash in between them.\n\nDo NOT use `/fare` or `/fare/history` for this. Those describe how the fare was *computed*; settlement rewrites the ride row and never touches the snapshots, so their total stays the pre-discount fare forever.\n\n```json\n{ \"total_fare\": 400,          // the fare before any discount\n  \"discount\": 50,             // what the promotion takes off\n  \"you_pay\": 350,             // cash the rider hands over\n  \"promotion_id\": \"01J...\",   // absent when full price\n  \"settled\": false }          // true once the ride settled\n```"
+      },
+      "response": []
+    },
+    {
+      "name": "wallet withdraw D",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{driver}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{local_base_url}}driver/wallet/withdraw",
+          "host": [
+            "{{local_base_url}}driver"
+          ],
+          "path": [
+            "wallet",
+            "withdraw"
+          ]
+        },
+        "description": "Withdraw wallet money to M-Pesa (B2C). Gated by PAYOUTS_ENABLED.\n\n**Note what the body does NOT contain: a phone number.** The server pays the number on the driver's own verified profile and has no field to override it — a client-supplied payout number would let anyone holding a token redirect the money.\n\nThe wallet is debited BEFORE the M-Pesa call. A refused request, a failed result callback or a queue timeout all credit it back as `payout_reversal`. One payout may be in flight per driver at a time; a second request is refused rather than queued.\n\nA 200 here means M-Pesa QUEUED the request, not that anyone was paid. Poll `wallet payouts D` for the terminal state.\n\n```json\n{ \"payout_id\": \"01J...\",\n  \"amount\": 350,\n  \"msisdn\": \"*********678\",   // masked\n  \"state\": \"processing\",\n  \"message\": \"Sent to M-Pesa...\" }\n```",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n    \"amount\": 350\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "wallet payouts D",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{driver}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{local_base_url}}driver/wallet/payouts?limit=20",
+          "host": [
+            "{{local_base_url}}driver"
+          ],
+          "path": [
+            "wallet",
+            "payouts"
+          ],
+          "query": [
+            {
+              "key": "limit",
+              "value": "20"
+            }
+          ]
+        },
+        "description": "Withdrawal history, newest first. `state` is one of `requested`, `acked`, `paid`, `failed`, `timed_out`.\n\n`requested` and `acked` are both IN FLIGHT — the money is out of the wallet and its fate is unknown. Only `paid` means it arrived; `failed` and `timed_out` mean the balance was restored.\n\nA payout stuck in flight past PAYOUT_STALE_AFTER_MINUTES is picked up by the reconciler, which asks M-Pesa what really happened rather than assuming — never re-send money to fix a timeout."
+      },
+      "response": []
+    },
+    {
+      "name": "wallet discounted-rides D",
+      "request": {
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{driver}}",
+              "type": "string"
+            }
+          ]
+        },
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{local_base_url}}driver/wallet/discounted-rides?limit=20&offset=0",
+          "host": [
+            "{{local_base_url}}driver"
+          ],
+          "path": [
+            "wallet",
+            "discounted-rides"
+          ],
+          "query": [
+            {
+              "key": "limit",
+              "value": "20"
+            },
+            {
+              "key": "offset",
+              "value": "0"
+            }
+          ]
+        },
+        "description": "Every ride this driver drove at a discounted fare, newest first, plus the counts that back the payout screen's header.\n\nEach ride carries a `status`:\n\n- `awaiting_payout` — the platform's share is in the wallet, withdrawable. This is what \"not yet compensated\" means, and `summary.awaiting_payout` is the number the driver app shows.\n- `in_transit` — inside a payout M-Pesa has not resolved. It has left the wallet but has NOT arrived, and can still fail and reverse, which is why it is not `paid_out`.\n- `paid_out` — reached the driver's phone.\n- `settled_off_bill` — legacy only: netted off a subscription bill under the superseded model. Nothing can withdraw it.\n\n`fare` is the FULL, pre-discount fare — what the driver earned (D1) — not the reduced amount the rider handed over. `discount` is what Sitwego owes back for that ride.\n\nRides stay in the list after they are paid out, so `rides.length` is NOT the count of what is owed; read `summary` for that. The summary spans the driver's whole history regardless of `limit`/`offset`.\n\nThe wallet is pooled (promotion credits AND referral rewards), so attribution is a FIFO watermark over the whole ledger against completed payouts — see docs/promotions.md → \"Which of these have I actually been paid for?\""
       },
       "response": []
     },

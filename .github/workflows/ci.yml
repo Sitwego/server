@@ -8,7 +8,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
+  # `-Z threads=8` is the parallel rustc front end and requires the nightly
+  # pinned in rust-toolchain.toml, which setup-rust-toolchain honours.
+  #
+  # It has to be repeated here rather than inherited from .cargo/config.toml:
+  # RUSTFLAGS as an env var *replaces* `build.rustflags`, it does not append to
+  # it, so setting only `-D warnings` would silently drop the flag.
+  RUSTFLAGS: "-D warnings -Z threads=8"
 
 jobs:
   lint-and-build:
@@ -44,9 +50,74 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin api
 
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    services:
+      # PostGIS, not plain Postgres: the promotion service-area checks use
+      # ST_Covers and the migrations create a GEOGRAPHY column.
+      postgres:
+        image: postgis/postgis:17-3.5
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sitwego_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      # Session revocation, presence, online time and ride chat (hub,
+      # presence, rate limits, end-to-end sockets) test against real Redis.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sitwego_test
+      TEST_REDIS_PORT: "6379"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            clang \
+            pkg-config \
+            libssl-dev \
+            libpq-dev \
+            librdkafka-dev \
+            postgresql-client
+
+      - name: Install Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Apply migrations
+        run: |
+          for f in $(ls packages/api/migrations/*.sql | sort); do
+            psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      # The promotion concurrency tests (D4/D5) are the reason this job
+      # exists: budget and redemption caps are where a race costs real money,
+      # and they must be guarded on every change, not spot-checked by hand.
+      - name: Test
+        run: cargo test -p api -p ws_server
+
   docker:
     name: Build & Push Docker Image
-    needs: lint-and-build
+    needs: [lint-and-build, test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

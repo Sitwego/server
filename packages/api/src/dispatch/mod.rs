@@ -1,5 +1,6 @@
 #[allow(clippy::module_inception)]
 pub mod dispatch;
+pub mod presence;
 pub mod state_machine;
 
 // use crate::cache::keys::ride_request_key;

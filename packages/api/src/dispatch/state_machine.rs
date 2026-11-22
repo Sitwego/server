@@ -9,13 +9,13 @@ use redis_store::{
     r_types::{AppError, GeoPoint, Radius},
 };
 use rust_decimal::Decimal;
-use sea_orm::{ActiveValue, Iterable};
+use sea_orm::{ActiveValue, EntityTrait, Iterable};
 use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 use std::{collections::HashSet, sync::Arc};
 use time::OffsetDateTime;
 use tokio::{
-    sync::broadcast,
+    sync::{broadcast, oneshot},
     time::{Duration, Instant},
 };
 use tracing::{error, info, warn};
@@ -40,12 +40,15 @@ use crate::{
     },
     dispatch::dispatch::DriverPoolManager,
     helper::{create_bucket_key, ttl_to_datetime},
+    promotions::DriverFareSplit,
     queries::{
         driver_stats::DriverStatsQueries, drivers::DriverQueries,
         get_fair_estimates::GetFairEstimates, ride::RideQueries,
     },
-    schemas::{driver_stats, location, ride_request},
-    types::{DriverId, NearbyDriverWithStat, TimeStamp, VehicleCategory},
+    schemas::{driver_stats, location, profile, ride_request},
+    types::{
+        DriverId, NearbyDriverWithStat, RideId, TimeStamp, VehicleCategory,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,7 +60,15 @@ pub struct RideRequestNotification {
     /// apps ignore this JSON field, so it's backward compatible.
     #[serde(default)]
     stops: Vec<RequestRideData>,
+    /// What the DRIVER earns. Unchanged by any discount — that is invariant D1
+    /// — so a driver app that predates `promotion` below still shows the right
+    /// earnings figure and behaves exactly as it did before.
     fare: i32,
+    /// Present when the platform is funding part of this ride. Without it the
+    /// driver arrives expecting `fare` in cash while the rider has been
+    /// promised less, and neither can settle the argument at the roadside.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promotion: Option<DriverFareSplit>,
     distance: f64,
     vc: Option<VehicleCategory>,
     duration: i32,
@@ -99,6 +110,52 @@ pub enum DispatchResult {
     CanceledRequest,
 }
 
+impl DispatchResult {
+    /// Dispatch gave up without finding a driver, so the rider is still
+    /// waiting on "Contacting drivers" and must be told.
+    fn search_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::NoDriversAvailable
+                | Self::MaxAttemptsReached
+                | Self::DeadlineExceeded
+        )
+    }
+}
+
+/// What the rider app gets when dispatch gives up: status 1 (`EXPIRED` in
+/// notif_test's `NextDriverOfferStatus`) and no payload. Every way of giving
+/// up sends the same event, because the rider app already ends the search on
+/// it. The proto's `NO_DRIVERS_AVAILABLE` (4) isn't used: no app handles it.
+fn search_ended_event(request_id: &str) -> NextDriverOfferEvent {
+    NextDriverOfferEvent {
+        event_id: ulid_string(),
+        timestamp: Utc::now().timestamp_millis(),
+        ride_request_id: request_id.to_string(),
+        status: 1,
+        payload: None,
+    }
+}
+
+async fn publish_search_ended(
+    api_ctx: &APIContext,
+    request_id: &str,
+    result: &DispatchResult,
+) {
+    let event = search_ended_event(request_id);
+    if let Err(e) = EventsManger::new(NEXT_DRIVER_OFFERS_STREAM)
+        .publish_event(Some(&event), &api_ctx.redis)
+        .await
+    {
+        error!(
+            request_id = %request_id,
+            result = ?result,
+            error = ?e,
+            "Failed to tell the rider the search ended"
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DispatchEvent {
     DriverResponse(DriverResponse),
@@ -124,7 +181,7 @@ pub struct DispatchStateMachine {
     attempts: usize,
     current_radius: f64,
     max_radius: f64,
-    cancelled: bool, // Track if request was cancelled
+    cancelled: bool, // The request was cancelled, so dispatch must stop
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +189,109 @@ pub struct DriverResponse {
     pub driver_id: String,
     pub accepted: bool,
     pub response_time_ms: u64,
+    pub reply: AcceptReply,
+}
+
+/// The dispatcher's answer to a driver's accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptOutcome {
+    /// The ride is now this driver's, and the row says `Accepted`.
+    Won,
+    /// The offer is gone: cancelled, expired, or held by another driver.
+    Lost,
+    /// The claim could not be written. The offer is still open, so a retry
+    /// can succeed.
+    Failed,
+}
+
+/// Where the dispatcher sends its answer. Sending an event only proves that a
+/// channel is open, not that the accept counted, so the accept handler waits
+/// for this before it does anything.
+///
+/// Events go through a broadcast channel, which requires `Clone`, so the
+/// one-shot sender is shared. Only the dispatcher ever answers.
+#[derive(Debug, Clone)]
+pub struct AcceptReply(
+    Arc<std::sync::Mutex<Option<oneshot::Sender<AcceptOutcome>>>>,
+);
+
+impl AcceptReply {
+    pub fn channel() -> (Self, oneshot::Receiver<AcceptOutcome>) {
+        let (tx, rx) = oneshot::channel();
+        (Self(Arc::new(std::sync::Mutex::new(Some(tx)))), rx)
+    }
+
+    fn send(&self, outcome: AcceptOutcome) {
+        let sender = self.0.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(sender) = sender {
+            // The handler may have timed out. It then re-reads the row, which
+            // is already correct, so a failed send needs no handling.
+            let _ = sender.send(outcome);
+        }
+    }
+}
+
+/// How the 15s grace period after an offer's timer ended.
+#[derive(Debug)]
+enum GraceOutcome {
+    Accepted(AcceptReply),
+    Cancelled,
+    Expired,
+}
+
+/// What came of trying to commit a driver's accept.
+enum AcceptCommit {
+    Committed,
+    /// The row is no longer an open offer to this driver, so dispatch is over.
+    Closed,
+    Failed,
+}
+
+/// Wait out the grace period, in which the current driver's accept may still be
+/// in flight. A cancel ends it at once, and is reported as a cancel so that
+/// dispatch stops instead of moving on to the next driver.
+async fn wait_out_grace(
+    rx: &mut broadcast::Receiver<DispatchEvent>,
+    driver_id: &str,
+    grace: Duration,
+) -> GraceOutcome {
+    let grace_end = Instant::now() + grace;
+    loop {
+        match tokio::time::timeout_at(grace_end, rx.recv()).await {
+            Err(_) | Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return GraceOutcome::Expired;
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Ok(DispatchEvent::CancelRequest)) => {
+                return GraceOutcome::Cancelled;
+            }
+            Ok(Ok(DispatchEvent::DriverResponse(r)))
+                if r.driver_id == driver_id && r.accepted =>
+            {
+                return GraceOutcome::Accepted(r.reply);
+            }
+            Ok(Ok(DispatchEvent::DriverResponse(r))) => {
+                r.reply.send(AcceptOutcome::Lost);
+            }
+        }
+    }
+}
+
+/// Read everything queued without waiting, and report whether a cancel was
+/// among it. Only for when no offer is open: any accept queued then cannot
+/// count, so it is refused here rather than left to time out.
+fn drain_for_cancel(rx: &mut broadcast::Receiver<DispatchEvent>) -> bool {
+    let mut cancelled = false;
+    loop {
+        match rx.try_recv() {
+            Ok(DispatchEvent::CancelRequest) => cancelled = true,
+            Ok(DispatchEvent::DriverResponse(r)) => {
+                r.reply.send(AcceptOutcome::Lost);
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => return cancelled,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +677,7 @@ impl DispatchStateMachine {
             to: self.ride_request.to.clone(),
             stops: self.ride_request.stops.clone(),
             fare: self.ride_request.fare,
+            promotion: self.ride_request.promotion.clone(),
             distance: ride_dx,
             vc: Some(result.vehicle_category),
             duration: ride_dt as i32,
@@ -576,6 +737,36 @@ impl DispatchStateMachine {
             ..Default::default()
         };
 
+        // The row goes first: it decides whether this offer may go out at all,
+        // and an accept needs it to exist.
+        let saved = self.save_ride_request(model).await;
+        if !matches!(saved, Ok(true))
+            || drain_for_cancel(&mut self.event_receiver)
+        {
+            match saved {
+                Err(e) => error!(
+                    request_id = %self.request_id,
+                    driver_id = %result.driver_id,
+                    error = ?e,
+                    "Failed to save ride request in DB"
+                ),
+                _ => self.cancelled = true,
+            }
+            if let Err(e) =
+                self.mgr.release_driver(&result.driver_id, 0.0, 500).await
+            {
+                error!(
+                    request_id = %self.request_id,
+                    driver_id = %result.driver_id,
+                    error = ?e,
+                    "Failed to release driver after withdrawing offer"
+                );
+            }
+            return Err(AppError::Conflict(
+                "Offer withdrawn before it was sent".to_string(),
+            ));
+        }
+
         // Push notification to Redis stream
         let notif_key =
             crate::cache::keys::notification_key(&result.driver_id, shard);
@@ -596,15 +787,6 @@ impl DispatchStateMachine {
                 request_id = %self.request_id,
                 driver_id = %result.driver_id,
                 "✅✅Ride request notification pushed"
-            );
-        }
-
-        if let Err(e) = self.save_ride_request(model).await {
-            error!(
-                request_id = %self.request_id,
-                driver_id = %result.driver_id,
-                error = ?e,
-                "Failed to save ride request in DB"
             );
         }
 
@@ -775,31 +957,23 @@ impl DispatchStateMachine {
     /// Run the dispatch state machine
     pub async fn run(mut self) -> DispatchResult {
         loop {
+            // An open offer reads its events below. Every other state is busy
+            // searching, so a cancel must be picked up here or the next driver
+            // gets a popup for a ride that no longer exists.
+            if !matches!(self.state, DispatchState::OfferingRide { .. })
+                && (self.cancelled
+                    || drain_for_cancel(&mut self.event_receiver))
+            {
+                return self.finish_cancelled().await;
+            }
+
             // Hard stop: global dispatch timeout
             if Instant::now() >= self.dispatch_deadline {
                 warn!(
                     request_id = %self.request_id,
                     "Dispatch deadline exceeded"
                 );
-                // publish event that dispatch failed due to deadline exceeded
-                let event_msg = NextDriverOfferEvent {
-                    event_id: ulid_string(),
-                    timestamp: Utc::now().timestamp_millis(),
-                    ride_request_id: self.request_id.to_string(),
-                    status: 1, // 1 indicates deadline expired
-                    payload: None,
-                };
-                let events_mgr = EventsManger::new(NEXT_DRIVER_OFFERS_STREAM);
-                if let Err(e) = events_mgr
-                    .publish_event(Some(&event_msg), &self.api_ctx.redis)
-                    .await
-                {
-                    error!(
-                        request_id = %self.request_id,
-                        error = ?e,
-                        "Failed to publish dispatch deadline exceeded event"
-                    );
-                }
+                // `start` tells the rider.
                 // Cleanup current offer if any
                 self.cleanup_current_offer(Some(0.5)).await;
                 return DispatchResult::DeadlineExceeded;
@@ -826,29 +1000,7 @@ impl DispatchStateMachine {
                             request_id = %self.request_id,
                             "Max attempts reached"
                         );
-                        let event_msg = NextDriverOfferEvent {
-                            event_id: ulid_string(),
-                            timestamp: Utc::now().timestamp_millis(),
-                            ride_request_id: self.request_id.to_string(),
-                            status: 1,
-                            payload: None,
-                        };
-                        let events_mgr = EventsManger::new(
-                            "rider:next_driver_offers_events",
-                        );
-                        if let Err(e) = events_mgr
-                            .publish_event(
-                                Some(&event_msg),
-                                &self.api_ctx.redis,
-                            )
-                            .await
-                        {
-                            error!(
-                                request_id = %self.request_id,
-                                error = ?e,
-                                "Failed to publish max attempts reached event"
-                            );
-                        }
+                        // `start` tells the rider.
                         // Cleanup current offer if any
                         self.cleanup_current_offer(None).await;
                         return DispatchResult::MaxAttemptsReached;
@@ -1024,33 +1176,29 @@ impl DispatchStateMachine {
                                         driver_id = %current_driver_id,
                                         "Ride request canceled by rider"
                                     );
+                                    self.send_offer_withdrawn_notice(&current_driver_id).await;
+                                    self.push_offer_withdrawn(&current_driver_id);
                                     self.cleanup_current_offer(None).await;
-
-                                    return DispatchResult::CanceledRequest;
+                                    return self.finish_cancelled().await;
                                 }
                                 Ok(DispatchEvent::DriverResponse(response)) if response.driver_id == current_driver_id => {
                                     let response_time = Instant::now().duration_since(offer_time);
 
                                     if response.accepted {
-                                        // Driver accepted: confirm the assignment (removes from
-                                        // inflight without putting driver back in the pool).
-                                        if let Err(e) = self
-                                            .mgr
-                                            .confirm_driver(&current_driver_id)
-                                            .await
-                                        {
-                                            error!(
-                                                request_id = %self.request_id,
-                                                driver_id = %current_driver_id,
-                                                error = ?e,
-                                                "Failed to confirm driver assignment"
-                                            );
+                                        match self.commit_accept(&current_driver_id, &response.reply).await {
+                                            AcceptCommit::Committed => {
+                                                return DispatchResult::Success {
+                                                    driver_id: current_driver_id,
+                                                    distance_km: dist,
+                                                };
+                                            }
+                                            AcceptCommit::Closed => {
+                                                self.cleanup_current_offer(None).await;
+                                                return self.finish_cancelled().await;
+                                            }
+                                            // Offer still open; the driver can retry.
+                                            AcceptCommit::Failed => {}
                                         }
-
-                                        return DispatchResult::Success {
-                                            driver_id: current_driver_id,
-                                            distance_km: dist,
-                                        };
                                     } else {
                                         info!(
                                             request_id = %self.request_id,
@@ -1058,6 +1206,7 @@ impl DispatchStateMachine {
                                             response_time_ms = response_time.as_millis(),
                                             "Driver rejected ride"
                                         );
+                                        self.record_unaccepted_offer(&current_driver_id).await;
 
                                         if let Err(e) = self.mgr.release_driver(
                                             &current_driver_id,
@@ -1078,7 +1227,8 @@ impl DispatchStateMachine {
                                     }
                                 }
                                 Ok(DispatchEvent::DriverResponse(response)) => {
-                                    // Stale response from different driver - ignore
+                                    // A driver this offer isn't with: refuse it.
+                                    response.reply.send(AcceptOutcome::Lost);
                                     warn!(
                                         request_id = %self.request_id,
                                         expected_driver = %current_driver_id,
@@ -1112,67 +1262,41 @@ impl DispatchStateMachine {
                             );
 
                             // Grace period: driver's HTTP accept may still be in-flight
-                            // (mobile network latency, connection retries).  Loop for the
-                            // full window so stale / cancel events don't cut it short.
-                            let grace_end = Instant::now() + Duration::from_secs(15);
-                            let accepted_in_grace = 'grace: loop {
-                                let remaining_grace =
-                                    grace_end.saturating_duration_since(Instant::now());
-                                if remaining_grace.is_zero() {
-                                    break false;
+                            // (mobile network latency, connection retries).
+                            match wait_out_grace(
+                                &mut self.event_receiver,
+                                &current_driver_id,
+                                Duration::from_secs(15),
+                            )
+                            .await
+                            {
+                                GraceOutcome::Cancelled => {
+                                    self.send_offer_withdrawn_notice(&current_driver_id).await;
+                                    self.push_offer_withdrawn(&current_driver_id);
+                                    self.cleanup_current_offer(None).await;
+                                    return self.finish_cancelled().await;
                                 }
-                                tokio::select! {
-                                    biased;
-                                    event = self.event_receiver.recv() => {
-                                        match event {
-                                            Ok(DispatchEvent::DriverResponse(r))
-                                                if r.driver_id == current_driver_id
-                                                    && r.accepted =>
-                                            {
-                                                break 'grace true;
-                                            }
-                                            Ok(DispatchEvent::CancelRequest) => {
-                                                // Rider cancelled during grace period
-                                                break 'grace false;
-                                            }
-                                            Ok(_) => {
-                                                // Stale event — keep waiting
-                                                continue;
-                                            }
-                                            Err(broadcast::error::RecvError::Closed) => {
-                                                // Channel closed
-                                                break 'grace false;
-                                            }
-                                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                                // Missed some messages — keep waiting
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                    _ = tokio::time::sleep(remaining_grace) => {
-                                        break 'grace false;
-                                    }
-                                }
-                            };
-
-                            if accepted_in_grace {
-                                warn!(
-                                    request_id = %self.request_id,
-                                    driver_id = %current_driver_id,
-                                    "Driver accepted during grace period"
-                                );
-                                if let Err(e) = self.mgr.confirm_driver(&current_driver_id).await {
-                                    error!(
+                                GraceOutcome::Accepted(reply) => {
+                                    warn!(
                                         request_id = %self.request_id,
                                         driver_id = %current_driver_id,
-                                        error = ?e,
-                                        "Failed to confirm driver during grace period"
+                                        "Driver accepted during grace period"
                                     );
+                                    match self.commit_accept(&current_driver_id, &reply).await {
+                                        AcceptCommit::Committed => {
+                                            return DispatchResult::Success {
+                                                driver_id: current_driver_id,
+                                                distance_km: dist,
+                                            };
+                                        }
+                                        AcceptCommit::Closed => {
+                                            self.cleanup_current_offer(None).await;
+                                            return self.finish_cancelled().await;
+                                        }
+                                        AcceptCommit::Failed => {}
+                                    }
                                 }
-                                return DispatchResult::Success {
-                                    driver_id: current_driver_id,
-                                    distance_km: dist,
-                                };
+                                GraceOutcome::Expired => {}
                             }
 
                             warn!(
@@ -1204,11 +1328,169 @@ impl DispatchStateMachine {
         }
     }
 
+    /// Commit an accept from the driver holding the offer, then answer them.
+    /// Writing the row before answering is what makes the race safe: if a
+    /// cancel got there first the write finds nothing to claim.
+    async fn commit_accept(
+        &self,
+        driver_id: &str,
+        reply: &AcceptReply,
+    ) -> AcceptCommit {
+        let ride_id = RideId(self.request_id.clone());
+        match self.api_ctx.db.accept_ride_request(&ride_id, driver_id).await {
+            Ok(true) => {
+                // Removes them from inflight without returning them to the pool.
+                if let Err(e) = self.mgr.confirm_driver(driver_id).await {
+                    error!(
+                        request_id = %self.request_id,
+                        driver_id = %driver_id,
+                        error = ?e,
+                        "Failed to confirm driver assignment"
+                    );
+                }
+                reply.send(AcceptOutcome::Won);
+                AcceptCommit::Committed
+            }
+            Ok(false) => {
+                reply.send(AcceptOutcome::Lost);
+                AcceptCommit::Closed
+            }
+            Err(e) => {
+                error!(
+                    request_id = %self.request_id,
+                    driver_id = %driver_id,
+                    error = ?e,
+                    "Failed to record driver accept"
+                );
+                reply.send(AcceptOutcome::Failed);
+                AcceptCommit::Failed
+            }
+        }
+    }
+
+    /// Tell the driver holding the offer that the rider cancelled, so their
+    /// popup closes instead of waiting for a tap that can only get a 410.
+    ///
+    /// Only for driver apps at `RIDE_CANCEL_NOTICE_MIN_VERSION_CAPTAIN` or
+    /// newer: older builds treat any notification as an offer and would show an
+    /// empty one. Unset means nobody gets it. Best effort, since the 410 is
+    /// still there if this is late or lost.
+    async fn send_offer_withdrawn_notice(&self, driver_id: &str) {
+        let minimum =
+            &self.api_ctx.config.ride_cancel_notice_min_version_captain;
+        if minimum.trim().is_empty() {
+            return;
+        }
+        let version = match profile::Entity::find_by_id(driver_id)
+            .one(self.api_ctx.db.conn())
+            .await
+        {
+            Ok(found) => found.and_then(|p| p.backend_app_version),
+            Err(e) => {
+                warn!(
+                    request_id = %self.request_id,
+                    driver_id = %driver_id,
+                    error = ?e,
+                    "Could not read driver app version for cancel notice"
+                );
+                return;
+            }
+        };
+        if !crate::chat::availability::supports_chat(
+            version.as_deref(),
+            minimum,
+        ) {
+            return;
+        }
+
+        // Long enough to cover the offer and its grace period, short enough
+        // that a driver reconnecting later isn't told about a dead ride.
+        let ttl = (Utc::now()
+            + chrono::Duration::milliseconds(self.ttl.as_millis() as i64)
+            + chrono::Duration::seconds(15))
+        .to_rfc3339();
+        let data =
+            serde_json::json!({ "ride_id": self.request_id }).to_string();
+        let fields: smallvec::SmallVec<[(String, String); 8]> = smallvec![
+            ("type".to_string(), "RideRequestCancelled".to_string()),
+            ("category".to_string(), "RIDE_REQUEST_CANCELLED".to_string()),
+            ("ttl".to_string(), ttl),
+            ("id".to_string(), self.request_id.to_string()),
+            ("data".to_string(), data),
+        ];
+        let shard = (cal_hash(driver_id) % 128) as u64;
+        let key = crate::cache::keys::notification_key(driver_id, shard);
+        if let Err(e) =
+            self.api_ctx.redis.xadd(&key, fields.to_vec(), 1000).await
+        {
+            error!(
+                request_id = %self.request_id,
+                driver_id = %driver_id,
+                error = ?e,
+                "Failed to push ride cancel notice"
+            );
+        }
+    }
+
+    /// The tray notification for the same driver. Unlike the notice above it
+    /// goes to every build: apps only display a push, never read it as an
+    /// offer.
+    fn push_offer_withdrawn(&self, driver_id: &str) {
+        crate::notif::ride_cancel::send(
+            self.api_ctx.db.clone(),
+            self.api_ctx.notif.clone(),
+            crate::notif::ride_cancel::offer_withdrawn(
+                driver_id,
+                &self.request_id,
+            ),
+        );
+    }
+
+    /// End a cancelled dispatch. Every cancel route has already closed the row
+    /// except Beckn's, and an offer may have written a row after the rider's
+    /// cancel found none, so close it here as well.
+    async fn finish_cancelled(&self) -> DispatchResult {
+        let ride_id = RideId(self.request_id.clone());
+        if let Err(e) = self.api_ctx.db.cancel_search_request(&ride_id).await {
+            error!(
+                request_id = %self.request_id,
+                error = ?e,
+                "Failed to close cancelled ride request"
+            );
+        }
+        DispatchResult::CanceledRequest
+    }
+
     pub async fn start(self) -> DispatchResult {
-        self.run().await
+        let request_id = self.request_id.clone();
+        let api_ctx = self.api_ctx.clone();
+        let result = self.run().await;
+        if result.search_failed() {
+            publish_search_ended(&api_ctx, &request_id, &result).await;
+        }
+        result
+    }
+
+    /// Count an offer the driver declined or let time out towards their
+    /// acceptance rate. Each offer ends in at most one of the two.
+    async fn record_unaccepted_offer(&self, driver_id: &str) {
+        if let Err(er) = self
+            .api_ctx
+            .db
+            .update_driver_stats_offers_received(driver_id.to_owned(), &1)
+            .await
+        {
+            error!(
+                request_id = %self.request_id,
+                driver_id = %driver_id,
+                error = ?er,
+                "Failed to update driver stats for offers received"
+            );
+        }
     }
 
     async fn ride_request_timout_hadler(&mut self, driver_id: &str) {
+        self.record_unaccepted_offer(driver_id).await;
         if let Err(er) = self
             .api_ctx
             .db
@@ -1227,7 +1509,7 @@ impl DispatchStateMachine {
     async fn save_ride_request(
         &self,
         m: ride_request::Model,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let end_otp = gen_strings::generate_otp(4);
         let from = transform_ride_request_location_data(
             self.ride_request.from.to_owned(),
@@ -1254,8 +1536,7 @@ impl DispatchStateMachine {
             .db
             .create_ride_request(m, from, to, end_otp, stop_ids)
             .await
-            .map_err(|err| AppError::InternalError(err.to_string()))?;
-        Ok(())
+            .map_err(|err| AppError::InternalError(err.to_string()))
     }
 }
 
@@ -1553,6 +1834,121 @@ pub fn calculate_cost(driver: &crate::types::NearbyDriverWithStat) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        AcceptOutcome, AcceptReply, DispatchEvent, DispatchResult,
+        DriverResponse, GraceOutcome, drain_for_cancel, search_ended_event,
+        wait_out_grace,
+    };
+    use tokio::sync::{broadcast, oneshot};
+    use tokio::time::Duration;
+
+    #[test]
+    fn the_rider_is_told_whenever_dispatch_gives_up() {
+        for gave_up in [
+            DispatchResult::NoDriversAvailable,
+            DispatchResult::MaxAttemptsReached,
+            DispatchResult::DeadlineExceeded,
+        ] {
+            assert!(gave_up.search_failed(), "{gave_up:?}");
+        }
+        for ended in [
+            DispatchResult::Success {
+                driver_id: "d1".into(),
+                distance_km: 1.0,
+            },
+            DispatchResult::CanceledRequest,
+            DispatchResult::ChannelClosed,
+        ] {
+            assert!(!ended.search_failed(), "{ended:?}");
+        }
+    }
+
+    #[test]
+    fn the_search_ended_event_is_the_one_the_rider_app_handles() {
+        let event = search_ended_event("r1");
+        assert_eq!(event.ride_request_id, "r1");
+        assert_eq!(event.status, 1);
+        assert!(event.payload.is_none());
+    }
+
+    fn accept_from(
+        driver_id: &str,
+    ) -> (DispatchEvent, oneshot::Receiver<AcceptOutcome>) {
+        let (reply, decision) = AcceptReply::channel();
+        let event = DispatchEvent::DriverResponse(DriverResponse {
+            driver_id: driver_id.to_string(),
+            accepted: true,
+            response_time_ms: 0,
+            reply,
+        });
+        (event, decision)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_grace_is_reported_as_a_cancel() {
+        let (tx, mut rx) = broadcast::channel(8);
+        tx.send(DispatchEvent::CancelRequest).unwrap();
+        let outcome =
+            wait_out_grace(&mut rx, "d1", Duration::from_secs(5)).await;
+        assert!(matches!(outcome, GraceOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ahead_of_an_accept_during_grace_wins() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (accept, decision) = accept_from("d1");
+        tx.send(DispatchEvent::CancelRequest).unwrap();
+        tx.send(accept).unwrap();
+        let outcome =
+            wait_out_grace(&mut rx, "d1", Duration::from_secs(5)).await;
+        assert!(matches!(outcome, GraceOutcome::Cancelled));
+        // Dispatch ends without answering, and the handler treats that as no.
+        drop((tx, rx));
+        assert!(decision.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_offered_drivers_accept_during_grace_is_returned_to_commit() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (accept, _decision) = accept_from("d1");
+        tx.send(accept).unwrap();
+        let outcome =
+            wait_out_grace(&mut rx, "d1", Duration::from_secs(5)).await;
+        assert!(matches!(outcome, GraceOutcome::Accepted(_)));
+    }
+
+    #[tokio::test]
+    async fn another_drivers_accept_during_grace_is_refused() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let (accept, decision) = accept_from("d2");
+        tx.send(accept).unwrap();
+        let outcome =
+            wait_out_grace(&mut rx, "d1", Duration::from_millis(20)).await;
+        assert!(matches!(outcome, GraceOutcome::Expired));
+        assert_eq!(decision.await.unwrap(), AcceptOutcome::Lost);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_queued_while_searching_is_found() {
+        let (tx, mut rx) = broadcast::channel(8);
+        assert!(!drain_for_cancel(&mut rx));
+        let (accept, decision) = accept_from("d1");
+        tx.send(accept).unwrap();
+        tx.send(DispatchEvent::CancelRequest).unwrap();
+        assert!(drain_for_cancel(&mut rx));
+        // No offer is open, so the queued accept is refused, not left waiting.
+        assert_eq!(decision.await.unwrap(), AcceptOutcome::Lost);
+        assert!(!drain_for_cancel(&mut rx));
+    }
+
+    #[test]
+    fn only_the_first_answer_is_delivered() {
+        let (reply, mut decision) = AcceptReply::channel();
+        reply.clone().send(AcceptOutcome::Won);
+        reply.send(AcceptOutcome::Lost);
+        assert_eq!(decision.try_recv().unwrap(), AcceptOutcome::Won);
+    }
+
     use chrono::DateTime;
     use redis_store::r_types::{Latitude, Longitude};
 

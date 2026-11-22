@@ -1,2 +1,8 @@
 [toolchain]
-channel = "1.92.0"
+# Nightly, because .cargo/config.toml sets `-Z threads=8` (parallel rustc front
+# end) and `-Z` is rejected outright by the stable compiler.
+#
+# Pinned to a date rather than bare "nightly" so builds stay reproducible and a
+# broken nightly can't land on main by itself. The Dockerfile parses the pin
+# out of this file, so bumping the date here updates the image too.
+channel = "nightly-2026-08-16"

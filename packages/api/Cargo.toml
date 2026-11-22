@@ -4,12 +4,17 @@ version = "0.1.0"
 edition = "2024"
 default-run = "api"
 
+# Opts this crate into [workspace.lints] in the root Cargo.toml.
+[lints]
+workspace = true
+
 [[bin]]
 name = "api"
 
 [dependencies]
 async-trait.workspace = true
 notif_api.workspace = true
+ws_server.workspace = true
 email_api.workspace = true
 axum.workspace = true
 anyhow.workspace = true
@@ -49,6 +54,7 @@ rand.workspace = true
 mimalloc = {workspace = true, features = ["secure"]}
 aes-gcm = "0.10.3"
 sha2.workspace = true
+hex.workspace = true
 axum-macros.workspace = true
 google_maps = "3.8.1"
 pathfinding = "4.14.0"
@@ -79,6 +85,15 @@ tracing-test = "0.2.5"
 # feature is unified into sea-orm only for api test builds, not the binary.
 sea-orm = { workspace = true, features = ["mock"] }
 wiremock = "0.6"
+# Property tests for the promotion discount rules: the D8/D2 invariants must
+# hold for every fare and rule configuration, not just the cases we thought of.
+proptest = "1.5"
+# A real WebSocket client for the ride chat end-to-end tests. Same version
+# axum's server side uses.
+tokio-tungstenite = "0.28"
+# HTTP client for the ride chat smoke test against the real binary
+# (tests/ride_chat_smoke.rs). Same version utils already locks.
+reqwest = { version = "0.12.15", default-features = false, features = ["json"] }
 
 [features]
 default = ["reqwest", "reqwest-multipart", "reqwest-middleware", "reqwest-json"]

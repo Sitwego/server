@@ -1,6 +1,6 @@
 use chrono::Utc;
 use db_store::Database;
-use sea_orm::{ActiveValue, entity::prelude::*};
+use sea_orm::{ActiveValue, ConnectionTrait, entity::prelude::*};
 
 use crate::{
     schemas::driver_stats::{self},
@@ -24,6 +24,13 @@ pub trait DriverStatsQueries {
         n: &i32,
     ) -> impl Future<Output = utils::Result<()>> + Send;
     fn update_driver_stats_rides_cancelled(
+        &self,
+        driver_id: String,
+        n: &i32,
+    ) -> impl Future<Output = utils::Result<()>> + Send;
+    /// Count offers the driver declined or let time out. An accepted offer is
+    /// counted by `accept_ride_request`, in the transaction that claims it.
+    fn update_driver_stats_offers_received(
         &self,
         driver_id: String,
         n: &i32,
@@ -149,6 +156,19 @@ impl DriverStatsQueries for Database {
         .await
     }
 
+    async fn update_driver_stats_offers_received(
+        &self,
+        driver_id: String,
+        n: &i32,
+    ) -> utils::Result<()> {
+        update_stats_helper(
+            self,
+            vec![(driver_stats::Column::OffersReceived, *n)],
+            &driver_id,
+        )
+        .await
+    }
+
     async fn update_driver_total_earnings(
         &self,
         driver_id: &DriverId,
@@ -204,6 +224,54 @@ impl DriverStatsQueries for Database {
     }
 }
 
+/// `numerator` as a percentage of `denominator`, or `None` when there is
+/// nothing to take a rate of.
+pub fn rate_percent(numerator: i32, denominator: i32) -> Option<f64> {
+    if denominator <= 0 {
+        return None;
+    }
+    Some(f64::from(numerator.max(0)) / f64::from(denominator) * 100.0)
+}
+
+/// Accepted offers as a percentage of the offers the driver received.
+pub fn acceptance_rate(
+    offers_accepted: i32,
+    offers_received: i32,
+) -> Option<f64> {
+    rate_percent(offers_accepted, offers_received)
+}
+
+/// Accepted rides the driver cancelled, as a percentage of the rides they
+/// accepted.
+pub fn cancellation_rate(
+    accepted_rides_cancelled: i32,
+    offers_accepted: i32,
+) -> Option<f64> {
+    rate_percent(accepted_rides_cancelled, offers_accepted)
+}
+
+/// Add to a driver's counters on `conn`. Pass the transaction that makes the
+/// change being counted, so a retry that changes nothing counts nothing.
+pub(crate) async fn increment_driver_stats<C: ConnectionTrait>(
+    conn: &C,
+    cols_inc: Vec<(impl ColumnTrait, i32)>,
+    driver_id: &str,
+) -> Result<(), DbErr> {
+    let mut query = driver_stats::Entity::update_many()
+        .col_expr(
+            driver_stats::Column::UpdatedAt,
+            Expr::val(Utc::now()).into(),
+        )
+        .filter(driver_stats::Column::DriverId.eq(driver_id));
+
+    for (column, increment_by) in cols_inc {
+        query = query.col_expr(column, Expr::col(column).add(increment_by));
+    }
+
+    query.exec(conn).await?;
+    Ok(())
+}
+
 async fn update_stats_helper(
     db: &Database,
     cols_inc: Vec<(impl ColumnTrait, i32)>,
@@ -213,22 +281,33 @@ async fn update_stats_helper(
         let driver_id = driver_id.to_string();
         let cols_inc = cols_inc.clone();
         Box::pin(async move {
-            let mut query = driver_stats::Entity::update_many()
-                .col_expr(
-                    driver_stats::Column::UpdatedAt,
-                    Expr::val(Utc::now()).into(),
-                )
-                .filter(driver_stats::Column::DriverId.eq(driver_id));
-
-            for (column, increment_by) in cols_inc {
-                query =
-                    query.col_expr(column, Expr::col(column).add(increment_by));
-            }
-
-            query.exec(&*tx).await?;
+            increment_driver_stats(&*tx, cols_inc, &driver_id).await?;
             Ok(())
         })
     })
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rate_is_the_share_as_a_percentage() {
+        assert_eq!(acceptance_rate(3, 4), Some(75.0));
+        assert_eq!(cancellation_rate(1, 8), Some(12.5));
+        assert_eq!(acceptance_rate(0, 5), Some(0.0));
+        assert_eq!(acceptance_rate(5, 5), Some(100.0));
+    }
+
+    #[test]
+    fn there_is_no_rate_without_a_denominator() {
+        assert_eq!(acceptance_rate(0, 0), None);
+        assert_eq!(cancellation_rate(0, 0), None);
+        // A driver who has been offered rides but accepted none has an
+        // acceptance rate of zero and no cancellation rate at all.
+        assert_eq!(acceptance_rate(0, 3), Some(0.0));
+        assert_eq!(cancellation_rate(0, 0), None);
+    }
 }

@@ -51,6 +51,16 @@ impl Claims {
             }
         }
     }
+
+    /// Who an expired token was issued to, for the log. The signature is
+    /// still checked, so a forged token names nobody. Never use this to let a
+    /// request through.
+    pub fn expired_subject(token: &str, key: &str) -> Option<String> {
+        let mut validation = Validation::default();
+        validation.validate_exp = false;
+        let key = DecodingKey::from_secret(key.as_ref());
+        decode::<Self>(token, &key, &validation).ok().map(|t| t.claims.sub)
+    }
 }
 
 #[derive(Error, Debug)]
@@ -61,4 +71,42 @@ pub enum ValidationTokenError {
     JwtError(#[from] jsonwebtoken::errors::Error),
     #[error("{0}")]
     Other(#[from] anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_with_exp(key: &str, sub: &str, exp: usize) -> String {
+        let claims = Claims {
+            sub: sub.to_string(),
+            exp,
+            iat: 0,
+        };
+        encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(key.as_ref()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_expired_token_still_names_its_owner_for_the_log() {
+        let token = token_with_exp("k", "rider-1", 1);
+        assert!(matches!(
+            Claims::decode_token(&token, "k"),
+            Err(ValidationTokenError::Expired)
+        ));
+        assert_eq!(
+            Claims::expired_subject(&token, "k").as_deref(),
+            Some("rider-1")
+        );
+    }
+
+    #[test]
+    fn a_token_signed_with_another_key_names_nobody() {
+        let token = token_with_exp("other", "rider-1", 1);
+        assert_eq!(Claims::expired_subject(&token, "k"), None);
+    }
 }

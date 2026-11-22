@@ -10,6 +10,7 @@ use tracing::{info_span, warn, warn_span};
 use crate::APIContext;
 use crate::dispatch::dispatch::DriverPoolManager;
 use crate::dispatch::state_machine::{DispatchEvent, DispatchStateMachine};
+use crate::promotions::DriverFareSplit;
 use crate::types::VehicleCategory;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -37,12 +38,19 @@ pub struct RequestDriver {
     /// direct rides. Capped at `MAX_RIDE_STOPS` at the API boundary.
     #[serde(default)]
     pub stops: Vec<RequestRideData>,
+    /// The FULL, agreed fare. A discount never reduces it — see `promotion`.
     pub fare: i32,
     pub dx: f64,
     pub duration: i32,
     pub vehicle_type: Option<Vec<VehicleCategory>>,
     pub radius: Radius,
     pub rider_profile: RiderDataInfo,
+    /// Set when a platform-funded discount was reserved for this booking, so
+    /// the offer reaching a driver can say what the rider will actually hand
+    /// over. Carried on the request rather than re-read at offer time because
+    /// `send_ride_request` already holds the reservation result.
+    #[serde(default)]
+    pub promotion: Option<DriverFareSplit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +167,21 @@ impl DispatchApiManager {
                 ride_req_id
             )),
         }
+    }
+
+    /// The rider who owns a dispatch that is still running.
+    pub fn rider_of(&self, ride_req_id: &str) -> Option<String> {
+        self.requests
+            .get(ride_req_id)
+            .map(|state| state.metadata.rider_id.clone())
+    }
+
+    /// The request a rider's dispatch is still searching for, if any.
+    pub fn search_of_rider(&self, rider_id: &str) -> Option<String> {
+        self.requests
+            .iter()
+            .find(|entry| entry.value().metadata.rider_id == rider_id)
+            .map(|entry| entry.key().clone())
     }
 
     /// Cleanup completed request
@@ -290,5 +313,28 @@ impl DispatcherQueue {
                 tracing::warn!("Dispatcher queue worker shutting down");
             });
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DispatchApiManager;
+
+    #[test]
+    fn a_running_search_is_found_by_its_rider_until_it_ends() {
+        let manager = DispatchApiManager::new();
+        let _rx = manager
+            .register_ride_request("ride-1".into(), "rider-1".into())
+            .unwrap();
+
+        assert_eq!(
+            manager.search_of_rider("rider-1").as_deref(),
+            Some("ride-1")
+        );
+        assert_eq!(manager.rider_of("ride-1").as_deref(), Some("rider-1"));
+        assert_eq!(manager.search_of_rider("rider-2"), None);
+
+        manager.cleanup_request("ride-1");
+        assert_eq!(manager.search_of_rider("rider-1"), None);
     }
 }

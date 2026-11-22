@@ -373,7 +373,20 @@ pub struct RideEndPayload {
     pub end_location: GeoLocation,
     pub distance_km: f64,
     pub duration_seconds: i32,
+    /// What the RIDER pays. On a discounted ride this is the post-discount
+    /// amount, so it must never be shown to a driver as their earnings.
     pub final_fare: f64,
+    /// What the DRIVER earns — the pre-discount fare (invariant D1). Equal to
+    /// `final_fare` on an undiscounted ride. Consumers building a driver-facing
+    /// receipt, earnings figure or push notification must read THIS field.
+    ///
+    /// Defaults to 0.0 when absent so older producers still deserialize; a
+    /// consumer seeing 0.0 should fall back to `final_fare`.
+    #[serde(default)]
+    pub original_fare: f64,
+    /// `original_fare - final_fare`; 0.0 when no promotion applied.
+    #[serde(default)]
+    pub discount_amount: f64,
     pub rider_rating: Option<Rating>,
     pub driver_rating: Option<Rating>,
 }

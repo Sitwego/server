@@ -2,7 +2,7 @@ use sea_orm::{Set, entity::prelude::*};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use super::docs::DocumentReviewStatus;
+use super::docs::{DocumentRejectReason, DocumentReviewStatus};
 #[derive(
     Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize,
 )]
@@ -33,8 +33,15 @@ pub struct Model {
     #[sea_orm(column_type = "String(StringLen::N(26))", nullable)]
     pub photo_reviewed_by: Option<String>,
     pub photo_reviewed_at: Option<DateTimeWithTimeZone>,
+    /// Legacy free-text reason, still written alongside the code.
     #[sea_orm(column_type = "Text", nullable)]
     pub photo_reject_reason: Option<String>,
+    /// Structured rejection reason; a DB CHECK guarantees it is set whenever
+    /// `photo_review_status` is `Rejected`.
+    #[sea_orm(nullable)]
+    pub photo_reason_code: Option<DocumentRejectReason>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub photo_reason_note: Option<String>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
