@@ -9,6 +9,8 @@
 //!   displayed by the apps, never read as an offer.
 //! - **Ride cancelled after accept:** whoever cancels, the other participant is
 //!   told. An admin cancel tells both.
+//! - **Search cancelled by support:** an admin cancelled before any driver
+//!   accepted. The rider is still waiting for a driver, so they are told.
 //!
 //! The values match what each app already handles. Driver app: `category`
 //! picks the channel and where a tap goes (`notificationRouter.ts`). Rider
@@ -108,6 +110,22 @@ pub fn ride_cancelled(
     }
 }
 
+/// For the rider whose search an admin cancelled before any driver accepted.
+/// Same channel and tap target as the rider's other cancel push.
+pub fn search_cancelled_by_support(
+    ride_id: &str,
+    rider_id: &str,
+) -> CancelPush {
+    CancelPush {
+        recipient_id: rider_id.to_string(),
+        title: "Your ride request was cancelled",
+        message: "Sitwego support cancelled this request. Please request a \
+                  new ride if you still need one.",
+        channel: RIDER_CANCEL_CHANNEL,
+        data: json!({ "type": "ride_updates", "ride_id": ride_id }),
+    }
+}
+
 /// Sends in the background. A failed push is logged by `spawn_notify` and
 /// never affects the cancel, which is already stored.
 pub fn send(db: Arc<Database>, notif: Arc<GorushClient>, push: CancelPush) {
@@ -173,9 +191,19 @@ mod tests {
     }
 
     #[test]
+    fn a_support_cancel_before_acceptance_tells_the_rider() {
+        let push = search_cancelled_by_support("r1", "c1");
+        assert_eq!(push.recipient_id, "c1");
+        assert_eq!(push.channel, RIDER_CANCEL_CHANNEL);
+        assert_eq!(push.data["type"], "ride_updates");
+        assert_eq!(push.data["ride_id"], "r1");
+    }
+
+    #[test]
     fn every_data_value_is_a_string() {
         let mut all = ride_cancelled("r1", "d1", "c1", AccountType::Admin);
         all.push(offer_withdrawn("d1", "r1"));
+        all.push(search_cancelled_by_support("r1", "c1"));
         for push in all {
             for (key, value) in push.data.as_object().unwrap() {
                 assert!(value.is_string(), "{key} is not a string");

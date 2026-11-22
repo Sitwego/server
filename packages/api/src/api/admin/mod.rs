@@ -10,6 +10,7 @@
 pub mod email_templates;
 pub mod online_time;
 pub mod promotions;
+pub mod rides;
 pub mod safety;
 
 use std::str::FromStr;
@@ -148,6 +149,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(safety::routes())
         // --- driver online time ---
         .merge(online_time::routes())
+        // --- staff ride actions (cancel) ---
+        .merge(rides::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,

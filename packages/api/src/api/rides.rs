@@ -1739,7 +1739,29 @@ pub struct CancellRideBody {
 
 #[derive(Debug, Deserialize)]
 pub struct CancelRideParams {
+    /// The side of the ride the caller is cancelling as: `customer` or
+    /// `driver`. `admin` is refused here; see `cancel_ride`.
     pub account_type: AccountType,
+}
+
+/// Whether `caller` may cancel this ride, as `role`, through the public
+/// route: only as the ride's own rider or its own driver.
+///
+/// `Admin` is never allowed. The query string is the caller's own claim, and
+/// this route only knows the caller's id, not whether they are staff. Trusting
+/// `account_type=admin` used to let any signed-in rider or driver cancel any
+/// ride and have it recorded and announced as Sitwego's.
+fn may_cancel_as(
+    role: &AccountType,
+    caller: &str,
+    customer_id: &str,
+    driver_id: &str,
+) -> bool {
+    match role {
+        AccountType::Customer => customer_id == caller,
+        AccountType::Driver => driver_id == caller,
+        AccountType::Admin => false,
+    }
 }
 
 const MAX_CANCEL_REASON_LEN: usize = 255;
@@ -1752,26 +1774,25 @@ pub async fn cancel_ride(
     Query(by): Query<CancelRideParams>,
     Json(body): Json<CancellRideBody>,
 ) -> Result<StatusCode, AppError> {
-    let reason = body.reason.trim().to_owned();
-    // A blank note is treated as no note, so the row stores NULL.
-    let note = body
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned);
-    if reason.is_empty() {
-        return Err(AppError::ValidationError(
-            "Cancellation reason is required".to_string(),
+    // Refused before the ride is read, so the answer is the same whether or
+    // not the ride exists. Staff cancel through the private admin plane
+    // (`POST /admin/rides/{ride_id}/cancel`), where the BFF has authenticated
+    // the admin and checked their permission.
+    if by.account_type == AccountType::Admin {
+        log_cancel_outcome(
+            "cancel_ride",
+            &ride_id,
+            &id,
+            403,
+            "admin cancel on the public route",
+        );
+        return Err(AppError::Forbidden(
+            "Not a participant of this ride".to_string(),
         ));
     }
-    if reason.len() > MAX_CANCEL_REASON_LEN
-        || note.as_deref().is_some_and(|n| n.len() > MAX_CANCEL_NOTE_LEN)
-    {
-        return Err(AppError::ValidationError(
-            "Cancellation reason or note is too long".to_string(),
-        ));
-    }
+
+    let (reason, note) =
+        validate_cancel_text(&body.reason, body.note.as_deref())?;
 
     let Some(ride_request) = ctx
         .db
@@ -1782,11 +1803,12 @@ pub async fn cancel_ride(
         return Err(AppError::NotFound("Ride request not found".to_string()));
     };
 
-    let is_participant = match by.account_type {
-        AccountType::Customer => ride_request.customer_id == id,
-        AccountType::Driver => ride_request.driver_id == id,
-        AccountType::Admin => true,
-    };
+    let is_participant = may_cancel_as(
+        &by.account_type,
+        &id,
+        &ride_request.customer_id,
+        &ride_request.driver_id,
+    );
     // 403, not 401: the apps treat 401 as an expired login and retry after
     // signing in again, which can't help here.
     if !is_participant {
@@ -1802,28 +1824,104 @@ pub async fn cancel_ride(
         ));
     }
 
+    cancel_ride_as(
+        &ctx,
+        CancelBy {
+            route: "cancel_ride",
+            role: by.account_type,
+            caller: &id,
+        },
+        &ride_id,
+        ride_request,
+        reason,
+        note,
+        &body.ride_path_id,
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+/// Trims the reason and note and checks their lengths. A blank note becomes
+/// no note, so the row stores NULL.
+pub(crate) fn validate_cancel_text(
+    reason: &str,
+    note: Option<&str>,
+) -> Result<(String, Option<String>), AppError> {
+    let reason = reason.trim().to_owned();
+    let note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned);
+    if reason.is_empty() {
+        return Err(AppError::ValidationError(
+            "Cancellation reason is required".to_string(),
+        ));
+    }
+    if reason.len() > MAX_CANCEL_REASON_LEN
+        || note.as_deref().is_some_and(|n| n.len() > MAX_CANCEL_NOTE_LEN)
+    {
+        return Err(AppError::ValidationError(
+            "Cancellation reason or note is too long".to_string(),
+        ));
+    }
+    Ok((reason, note))
+}
+
+/// Who is cancelling, once the route has decided they may.
+pub(crate) struct CancelBy<'a> {
+    /// Route name for the `ride_cancel_outcome` log line.
+    pub route: &'static str,
+    pub role: AccountType,
+    /// The rider, driver or admin id, for the log.
+    pub caller: &'a str,
+}
+
+/// What a permitted cancel did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    Cancelled,
+    /// It was already cancelled. Not an error: the apps retry cancels.
+    AlreadyCancelled,
+}
+
+/// Cancels `ride_request` and runs everything that follows: stops dispatch,
+/// releases the discount, updates driver stats, clears the ride cache, ends
+/// the driver's trip time and chat, tells the other side and publishes
+/// `RideCancelEvent`.
+///
+/// Does no authorization. Each route checks the caller first: the public
+/// route allows only the ride's own rider or driver, and the admin plane is
+/// reached only through the BFF.
+///
+/// A completed ride, or one another request closed first, is `410 Gone`.
+pub(crate) async fn cancel_ride_as(
+    ctx: &Arc<APIContext>,
+    by: CancelBy<'_>,
+    ride_id: &RideId,
+    ride_request: crate::schemas::ride_request::Model,
+    reason: String,
+    note: Option<String>,
+    ride_path_id: &str,
+) -> Result<CancelOutcome, AppError> {
+    let CancelBy {
+        route,
+        role,
+        caller,
+    } = by;
+
     // Idempotent: the rider app retries failed cancels (react-query
     // `retry: 3`), so a repeat of an already-applied cancel must succeed
     // quietly instead of surfacing an error for a ride that IS cancelled.
     match ride_request.request_status {
         RideRequestStatus::Canceled => {
             log_cancel_outcome(
-                "cancel_ride",
-                &ride_id,
-                &id,
+                route,
+                ride_id,
+                caller,
                 200,
                 "already cancelled",
             );
-            return Ok(StatusCode::OK);
+            return Ok(CancelOutcome::AlreadyCancelled);
         }
         RideRequestStatus::Completed => {
-            log_cancel_outcome(
-                "cancel_ride",
-                &ride_id,
-                &id,
-                410,
-                "ride completed",
-            );
+            log_cancel_outcome(route, ride_id, caller, 410, "ride completed");
             return Err(AppError::Gone("Ride already completed".to_string()));
         }
         _ => {}
@@ -1834,18 +1932,18 @@ pub async fn cancel_ride(
     let cancelled = ctx
         .db
         .cancel_ride_request(
-            &ride_id,
+            ride_id,
             &reason,
             note.as_deref(),
-            &by.account_type.to_string(),
+            &role.to_string(),
         )
         .await
         .map_err(|err| AppError::InternalError(err.to_string()))?;
     if !cancelled {
         log_cancel_outcome(
-            "cancel_ride",
-            &ride_id,
-            &id,
+            route,
+            ride_id,
+            caller,
             410,
             "closed by another request first",
         );
@@ -1853,7 +1951,7 @@ pub async fn cancel_ride(
             "Ride already canceled or completed".to_string(),
         ));
     }
-    log_cancel_outcome("cancel_ride", &ride_id, &id, 200, "ride cancelled");
+    log_cancel_outcome(route, ride_id, caller, 200, "ride cancelled");
 
     // From here the cancellation is durable — the remaining steps are
     // best-effort and must not fail the request.
@@ -1869,7 +1967,7 @@ pub async fn cancel_ride(
     // budget came back. A cancellation FEE, if one is charged, is unaffected:
     // discounts never apply to it.
     if ctx.config.promotions_enabled {
-        let release_reason = match by.account_type {
+        let release_reason = match role {
             AccountType::Driver => ReleaseReason::RideCancelledDriver,
             AccountType::Customer => ReleaseReason::RideCancelledRider,
             AccountType::Admin => ReleaseReason::AdminReversal,
@@ -1886,7 +1984,7 @@ pub async fn cancel_ride(
         }
     }
 
-    if by.account_type == AccountType::Driver
+    if role == AccountType::Driver
         && let Err(err) = ctx
             .db
             .update_driver_stats_rides_cancelled(
@@ -1906,8 +2004,8 @@ pub async fn cancel_ride(
     if let Err(err) = ride_clean_up(
         &ctx.redis,
         &DriverId(ride_request.driver_id.clone()),
-        &ride_id,
-        &body.ride_path_id,
+        ride_id,
+        ride_path_id,
     )
     .await
     {
@@ -1919,36 +2017,52 @@ pub async fn cancel_ride(
         );
     }
 
+    let on_trip =
+        RideRequestStatus::ON_TRIP.contains(&ride_request.request_status);
+
     // A driver who held the ride goes back into the pool (or offline, if
     // they asked to during it). Before acceptance the row's driver is only
     // the current offer candidate, whom dispatch releases itself.
-    if RideRequestStatus::ON_TRIP.contains(&ride_request.request_status) {
+    if on_trip {
         track::ride_ended(
-            &ctx,
+            ctx,
             &ride_request.driver_id,
             &ride_id.0,
             RideOutcome::Canceled,
         )
         .await;
     }
-    crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
+    crate::chat::lifecycle::ride_ended(ctx, &ride_id.0).await;
 
-    // Tell the other side. Before acceptance there is nobody to tell here:
-    // the rider has no driver yet, and dispatch tells the driver holding the
-    // offer when it handles the cancel above.
-    if RideRequestStatus::ON_TRIP.contains(&ride_request.request_status) {
-        for push in crate::notif::ride_cancel::ride_cancelled(
+    // Tell whoever didn't cancel. Before acceptance a driver who cancels has
+    // nothing to cancel, a rider knows already, and dispatch tells the driver
+    // holding the offer when it handles the cancel above. Only an admin
+    // cancel of a live search leaves someone uninformed: the rider, who is
+    // still waiting for a driver. A search that already expired or failed
+    // has told them so; a late "support cancelled" push would only confuse.
+    let pushes = if on_trip {
+        crate::notif::ride_cancel::ride_cancelled(
             &ride_id.0,
             &ride_request.driver_id,
             &ride_request.customer_id,
-            by.account_type.clone(),
-        ) {
-            crate::notif::ride_cancel::send(
-                ctx.db.clone(),
-                ctx.notif.clone(),
-                push,
-            );
-        }
+            role.clone(),
+        )
+    } else if role == AccountType::Admin
+        && ride_request.request_status == RideRequestStatus::New
+    {
+        vec![crate::notif::ride_cancel::search_cancelled_by_support(
+            &ride_id.0,
+            &ride_request.customer_id,
+        )]
+    } else {
+        Vec::new()
+    };
+    for push in pushes {
+        crate::notif::ride_cancel::send(
+            ctx.db.clone(),
+            ctx.notif.clone(),
+            push,
+        );
     }
 
     let ride_cancel_event = RideCanceledEvent {
@@ -1964,7 +2078,7 @@ pub async fn cancel_ride(
         event_payload: EventPayload {
             ride_cancel: RideCancelPayload {
                 reason,
-                canceled_by: match by.account_type {
+                canceled_by: match role {
                     AccountType::Driver => 0,
                     AccountType::Customer => 1,
                     AccountType::Admin => 2,
@@ -1987,7 +2101,7 @@ pub async fn cancel_ride(
         );
     }
 
-    Ok(StatusCode::OK)
+    Ok(CancelOutcome::Cancelled)
 }
 
 #[derive(Debug, Serialize)]
@@ -4261,5 +4375,59 @@ mod ride_status_tests {
             ActiveRideRole::Driver
         );
         assert!(ride_status_of("someone-else", &r, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cancel_permission_tests {
+    use super::{AccountType, CancelRideParams, may_cancel_as};
+
+    const RIDER: &str = "01RIDER0000000000000000000";
+    const DRIVER: &str = "01DRIVER000000000000000000";
+    const STRANGER: &str = "01STRANGER0000000000000000";
+
+    #[test]
+    fn only_the_rides_own_rider_and_driver_may_cancel() {
+        let ok = |role, caller| may_cancel_as(&role, caller, RIDER, DRIVER);
+        assert!(ok(AccountType::Customer, RIDER));
+        assert!(ok(AccountType::Driver, DRIVER));
+
+        // Claiming the other side does not work.
+        assert!(!ok(AccountType::Driver, RIDER));
+        assert!(!ok(AccountType::Customer, DRIVER));
+        assert!(!ok(AccountType::Customer, STRANGER));
+        assert!(!ok(AccountType::Driver, STRANGER));
+    }
+
+    #[test]
+    fn claiming_admin_never_grants_a_cancel() {
+        for caller in [RIDER, DRIVER, STRANGER] {
+            assert!(
+                !may_cancel_as(&AccountType::Admin, caller, RIDER, DRIVER),
+                "{caller} cancelled as admin"
+            );
+        }
+    }
+
+    #[test]
+    fn the_admin_claim_parses_so_the_handler_can_refuse_it() {
+        // If `admin` failed to parse, axum would answer 400 before the
+        // handler, which hides the refusal from the cancel-outcome log.
+        let parse = |uri: &str| {
+            axum::extract::Query::<CancelRideParams>::try_from_uri(
+                &uri.parse().unwrap(),
+            )
+            .unwrap()
+            .0
+            .account_type
+        };
+        assert_eq!(
+            parse("/api/cancel-ride/x?account_type=admin"),
+            AccountType::Admin
+        );
+        assert_eq!(
+            parse("/api/cancel-ride/x?account_type=customer"),
+            AccountType::Customer
+        );
     }
 }
