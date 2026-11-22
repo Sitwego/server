@@ -308,7 +308,11 @@ pub(crate) async fn update_subscriptions(
 
     // Deletes ride chats past retention and closes conversations a missed
     // ride transition left open. Always on: retention is a legal duty.
-    api::jobs::chat_retention::schedule(&scheduler, ctx).await?;
+    api::jobs::chat_retention::schedule(&scheduler, ctx.clone()).await?;
+
+    // Republishes ride display snapshots a hook or a push missed. No-op
+    // unless Live Updates are enabled.
+    api::jobs::ride_display_reaper::schedule(&scheduler, ctx).await?;
 
     scheduler.start().await?;
 

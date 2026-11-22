@@ -32,6 +32,14 @@ pub struct AndroidNotificationConfig {
 pub struct AndroidConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification: Option<AndroidNotificationConfig>,
+    /// Messages with the same key replace each other while the device is
+    /// unreachable; only the newest is delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_key: Option<String>,
+    /// How long FCM keeps an undelivered message, as seconds with an `s`
+    /// suffix (`"120s"`), the form the FCM v1 API takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
 }
 
 /// A single Gorush notification entry.
@@ -39,7 +47,11 @@ pub struct AndroidConfig {
 pub struct Notification {
     pub tokens: Vec<String>,
     pub platform: u8,
+    /// Empty together with `message` makes a data-only message: Gorush then
+    /// attaches no notification, and nothing is shown by the system.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<String>,
@@ -113,6 +125,8 @@ mod tests {
                     click_action: Some("ACT".into()),
                     tag: Some("tag-1".into()),
                 }),
+                collapse_key: None,
+                ttl: None,
             }),
             priority: Some("high".into()),
             content_available: Some(true),

@@ -585,6 +585,8 @@ pub async fn create_ride(
                 ))
             })?;
 
+        crate::ride_display::publish::lifecycle(&ctx, &ride_info.ride_id.0);
+
         ctx.redis
             .xadd_event(RIDE_EVENTS_STREAM, &ride_start_event)
             .await
@@ -1720,6 +1722,8 @@ pub async fn add_ride_stop(
         }
     }
 
+    crate::ride_display::publish::lifecycle(&ctx, &ride_id.0);
+
     let added_distance_km =
         (meters_to_km(new_dx_m) - meters_to_km(old_dx_m)).max(0.0);
     let added_duration_seconds = (new_dr_s as i64 - old_dr_s as i64).max(0);
@@ -2096,6 +2100,7 @@ pub(crate) async fn cancel_ride_as(
         .await;
     }
     crate::chat::lifecycle::ride_ended(ctx, &ride_id.0).await;
+    crate::ride_display::publish::lifecycle(ctx, &ride_id.0);
 
     // Tell whoever didn't cancel. Before acceptance a driver who cancels has
     // nothing to cancel, a rider knows already, and dispatch tells the driver
@@ -2454,6 +2459,8 @@ async fn claim_and_set_up_ride(
                 &requested_ride.customer_id,
             )
             .await;
+
+            crate::ride_display::publish::lifecycle(&ctx, &ride_id.0);
 
             let promotion = discount_on_accepted_ride(
                 &ctx,
@@ -3182,6 +3189,8 @@ pub async fn driver_arrived_at_pickup_location(
             .await;
         }
 
+        crate::ride_display::publish::driver_arrived(&ctx, &ride.id).await;
+
         let ride_arrived_event = DriverArrivedEvent {
             event_id: ulid_string(),
             timestamp: now,
@@ -3404,6 +3413,7 @@ pub async fn end_ride(
         )
         .await;
         crate::chat::lifecycle::ride_ended(&ctx, &ride_id.0).await;
+        crate::ride_display::publish::lifecycle(&ctx, &ride_id.0);
 
         // On a retry the recorded route was already written and its points
         // cleared, so sending again would overwrite it with the end point
@@ -3727,6 +3737,11 @@ async fn process_ride_coordinates(params: RideParams) -> Result<(), AppError> {
     };
 
     job_tasks.push(Box::pin(update_driver_location_info));
+
+    if let Some(info) = ride_info.as_ref() {
+        crate::ride_display::publish::tracking_tick(&ctx, info, &position_info)
+            .await;
+    }
 
     // Notify the customer as the driver closes in on the pickup point. The
     // state is a forward-only ratchet, so a strict increase fires each

@@ -16,6 +16,9 @@ pub struct NotificationBuilder {
     android_tag: Option<String>,
     priority: Option<String>,
     content_available: Option<bool>,
+    data_only: bool,
+    android_collapse_key: Option<String>,
+    android_ttl_secs: Option<u32>,
 }
 
 impl NotificationBuilder {
@@ -86,6 +89,29 @@ impl NotificationBuilder {
         self
     }
 
+    pub fn normal_priority(mut self) -> Self {
+        self.priority = Some("normal".to_string());
+        self
+    }
+
+    /// A message the system shows nothing for: it carries `data` only and
+    /// the app decides what to do with it. Title and message are not needed
+    /// and are dropped if set.
+    pub fn data_only(mut self) -> Self {
+        self.data_only = true;
+        self
+    }
+
+    pub fn android_collapse_key(mut self, key: impl Into<String>) -> Self {
+        self.android_collapse_key = Some(key.into());
+        self
+    }
+
+    pub fn android_ttl_secs(mut self, secs: u32) -> Self {
+        self.android_ttl_secs = Some(secs);
+        self
+    }
+
     pub fn content_available(mut self) -> Self {
         self.content_available = Some(true);
         self
@@ -96,21 +122,35 @@ impl NotificationBuilder {
             return Err("at least one FCM/APNs token is required");
         }
         let platform = self.platform.ok_or("platform is required")?;
-        let title = self.title.ok_or("title is required")?;
-        let message = self.message.ok_or("message is required")?;
+        let (title, message) = if self.data_only {
+            if self.data.is_none() {
+                return Err("a data-only message needs data");
+            }
+            (String::new(), String::new())
+        } else {
+            (
+                self.title.ok_or("title is required")?,
+                self.message.ok_or("message is required")?,
+            )
+        };
 
-        let has_android = self.android_channel.is_some()
-            || self.android_color.is_some()
-            || self.android_click_action.is_some()
-            || self.android_tag.is_some();
+        let has_display = !self.data_only
+            && (self.android_channel.is_some()
+                || self.android_color.is_some()
+                || self.android_click_action.is_some()
+                || self.android_tag.is_some());
+        let has_delivery = self.android_collapse_key.is_some()
+            || self.android_ttl_secs.is_some();
 
-        let android = has_android.then_some(AndroidConfig {
-            notification: Some(AndroidNotificationConfig {
+        let android = (has_display || has_delivery).then_some(AndroidConfig {
+            notification: has_display.then_some(AndroidNotificationConfig {
                 channel_id: self.android_channel,
                 color: self.android_color,
                 click_action: self.android_click_action,
                 tag: self.android_tag,
             }),
+            collapse_key: self.android_collapse_key,
+            ttl: self.android_ttl_secs.map(|secs| format!("{secs}s")),
         });
 
         Ok(Notification {
@@ -248,6 +288,44 @@ mod tests {
         assert!(notif.color.is_none());
         assert!(notif.tag.is_none());
         assert!(notif.click_action.is_none());
+    }
+
+    #[test]
+    fn a_data_only_message_has_no_title_message_or_display_options() {
+        let n = NotificationBuilder::new()
+            .token("t")
+            .platform(Platform::Android)
+            .title("ignored")
+            .android_channel("ignored")
+            .data(json!({ "k": "v" }))
+            .data_only()
+            .android_collapse_key("ride")
+            .android_ttl_secs(120)
+            .normal_priority()
+            .build()
+            .unwrap();
+        let v = serde_json::to_value(&n).unwrap();
+        let body = v.as_object().unwrap();
+        assert!(!body.contains_key("title"));
+        assert!(!body.contains_key("message"));
+        assert_eq!(v["priority"], "normal");
+        assert_eq!(v["data"]["k"], "v");
+        assert_eq!(v["android"]["collapse_key"], "ride");
+        assert_eq!(v["android"]["ttl"], "120s");
+        assert!(
+            !v["android"].as_object().unwrap().contains_key("notification")
+        );
+    }
+
+    #[test]
+    fn a_data_only_message_without_data_is_refused() {
+        let err = NotificationBuilder::new()
+            .token("t")
+            .platform(Platform::Android)
+            .data_only()
+            .build()
+            .unwrap_err();
+        assert_eq!(err, "a data-only message needs data");
     }
 
     // ── build failures ────────────────────────────────────────────────────────

@@ -247,6 +247,40 @@ pub struct Config {
     /// the build that handles it is live.
     #[serde(default)]
     pub ride_cancel_notice_min_version_captain: String,
+    /// Server-side kill switch for rider ride display snapshots (Android
+    /// Live Updates). Off by default: the backend ships dark. When off no
+    /// snapshot is generated or pushed, and `GET /api/rides/display` tells
+    /// the app to clear what it shows. See docs/live-updates/README.md.
+    #[serde(default)]
+    pub live_updates_enabled: bool,
+    /// Kill switch for the mobile side alone: snapshots are still generated,
+    /// but the app is told not to render them.
+    #[serde(default = "default_true")]
+    pub live_update_render_enabled: bool,
+    /// Oldest customer-app version that renders snapshots. Empty (the
+    /// default) pushes them to nobody: older builds must never receive them.
+    #[serde(default)]
+    pub live_update_min_version_customer: String,
+    /// A routine ETA change smaller than this many seconds is not pushed.
+    #[serde(default = "default_live_update_eta_delta_secs")]
+    pub live_update_eta_delta_secs: i64,
+    /// At most one routine push per ride in this many seconds.
+    #[serde(default = "default_live_update_min_interval_secs")]
+    pub live_update_min_interval_secs: i64,
+    /// A push at least this often while the driver's fixes keep arriving,
+    /// so the display does not expire on a ride that is standing still.
+    #[serde(default = "default_live_update_heartbeat_secs")]
+    pub live_update_heartbeat_secs: i64,
+    /// A routine update is sent at high priority when the ETA has moved this
+    /// many seconds since the last high-priority push...
+    #[serde(default = "default_live_update_urgent_delta_secs")]
+    pub live_update_urgent_delta_secs: i64,
+    /// ...and that push was at least this many seconds ago.
+    #[serde(default = "default_live_update_urgent_min_interval_secs")]
+    pub live_update_urgent_min_interval_secs: i64,
+    /// How often a lifecycle snapshot is retried before it is given up on.
+    #[serde(default = "default_live_update_max_dispatch_attempts")]
+    pub live_update_max_dispatch_attempts: i32,
     /// What happens when a driver is activated from a handset another
     /// activated driver already uses: `off`, `shadow` (default) or `enforce`.
     ///
@@ -270,6 +304,34 @@ pub struct Config {
     /// succeed. See `utils::hashing_algo::device_hash`.
     #[serde(default)]
     pub device_hash_pepper: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_live_update_eta_delta_secs() -> i64 {
+    30
+}
+
+fn default_live_update_min_interval_secs() -> i64 {
+    20
+}
+
+fn default_live_update_heartbeat_secs() -> i64 {
+    120
+}
+
+fn default_live_update_urgent_delta_secs() -> i64 {
+    120
+}
+
+fn default_live_update_urgent_min_interval_secs() -> i64 {
+    60
+}
+
+fn default_live_update_max_dispatch_attempts() -> i32 {
+    5
 }
 
 fn default_email_from() -> String {

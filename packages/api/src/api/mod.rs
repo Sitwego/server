@@ -319,6 +319,11 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             get(rides::get_ride_status).layer(user_layer.clone()),
         )
         .route(
+            "/api/rides/display",
+            get(crate::ride_display::http::get_display)
+                .layer(user_layer.clone()),
+        )
+        .route(
             "/api/rides/{ride_id}/fare",
             get(ride_fare::get_current_fare).layer(user_layer.clone()),
         )
