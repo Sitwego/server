@@ -10,6 +10,7 @@
 pub mod email_templates;
 pub mod online_time;
 pub mod promotions;
+pub mod ride_funnel;
 pub mod rides;
 pub mod safety;
 
@@ -151,6 +152,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(online_time::routes())
         // --- staff ride actions (cancel) ---
         .merge(rides::routes())
+        // --- ride funnel report ---
+        .merge(ride_funnel::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,

@@ -14,6 +14,7 @@ use tokio::try_join;
 use tracing::info_span;
 // use time::OffsetDateTime;
 use super::driver_stats::increment_driver_stats;
+use super::ride_funnel;
 use crate::schemas::{driver_stats, location, ride_request, ride_request_stop};
 use crate::types::*;
 use crate::{schemas::ride, types::DriverId};
@@ -686,6 +687,8 @@ impl RideQueries for Database {
 
                 let by_driver =
                     canceled_by == AccountType::Driver.to_string();
+                let reason_for_funnel = reason.clone();
+                let canceled_by_for_funnel = canceled_by.clone();
 
                 // The status guard makes the flip atomic: a request that a
                 // concurrent cancel or completion already closed is left
@@ -711,6 +714,17 @@ impl RideQueries for Database {
                 if res.rows_affected() == 0 {
                     return Ok(false);
                 }
+
+                // Before or after acceptance comes from the attempt itself,
+                // whose `accepted_at` the cancel keeps.
+                ride_funnel::mark_cancelled(
+                    &*tx,
+                    &ride_id,
+                    &reason_for_funnel,
+                    &canceled_by_for_funnel,
+                    Utc::now(),
+                )
+                .await?;
 
                 if let Some(before) = before
                     && by_driver
@@ -771,13 +785,14 @@ impl RideQueries for Database {
             let ride_id = ride_id.clone();
             let driver_id = driver_id.clone();
             Box::pin(async move {
+                let now = Utc::now();
                 let res = tx
                     .execute(Statement::from_sql_and_values(
                         DbBackend::Postgres,
                         "UPDATE ride_requests SET request_status = 'Accepted'::ride_request_status, updated_at = $1 WHERE id = $2 AND driver_id = $3 AND request_status = 'New'::ride_request_status",
                         vec![
-                            Value::ChronoDateTimeUtc(Some(Box::new(Utc::now()))),
-                            ride_id.into(),
+                            Value::ChronoDateTimeUtc(Some(Box::new(now))),
+                            ride_id.clone().into(),
                             driver_id.clone().into(),
                         ],
                     ))
@@ -785,6 +800,10 @@ impl RideQueries for Database {
                 if res.rows_affected() == 0 {
                     return Ok(false);
                 }
+
+                // The funnel's first acceptance commits with the claim.
+                ride_funnel::mark_accepted(&*tx, &ride_id, &driver_id, now)
+                    .await?;
 
                 // Counted with the claim, so a repeated accept, which claims
                 // nothing, counts nothing either.
@@ -909,6 +928,7 @@ impl RideQueries for Database {
             ],
         ))
         .await?;
+        ride_funnel::mark_completed(&tx, &ride_id.0, now).await?;
         tx.commit().await?;
 
         Ok(true)

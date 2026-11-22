@@ -1465,6 +1465,8 @@ impl DispatchStateMachine {
         let request_id = self.request_id.clone();
         let api_ctx = self.api_ctx.clone();
         let result = self.run().await;
+        crate::ride_funnel::record_dispatch_end(&api_ctx, &request_id, &result)
+            .await;
         if result.search_failed() {
             publish_search_ended(&api_ctx, &request_id, &result).await;
         }
