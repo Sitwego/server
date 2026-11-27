@@ -10,7 +10,7 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use db_store::Database;
 use redis_store::r_types::AppError;
 use sea_orm::{
@@ -20,6 +20,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use utils::gen_strings::ulid_string;
 
+use crate::safety::cases::StaffedHours;
+use crate::safety::schedule::{RotaMember, TierHistory};
 use crate::safety::{
     AgentAction, IncidentOutcome, IncidentSnapshot, IncidentSource,
     IncidentStatus, SnapshotPlace, TransitionError, TriggerEffect, on_ack,
@@ -83,8 +85,14 @@ pub struct IncidentLocationRow {
     pub lat: f64,
     pub lng: f64,
     pub accuracy_m: Option<f32>,
+    /// When the device took the fix, or when we received it if
+    /// `sampled_at_known` is false: its age is then unknown.
     pub recorded_at: DateTime<FixedOffset>,
+    pub sampled_at_known: bool,
 }
+
+const ONCALL_COLUMNS: &str = "id, name, phone, tier, active, \
+    last_test_sent_at, last_test_ok_at, last_test_result";
 
 #[derive(Debug, Clone, FromQueryResult, Serialize)]
 pub struct OncallRow {
@@ -93,6 +101,21 @@ pub struct OncallRow {
     pub phone: String,
     pub tier: i16,
     pub active: bool,
+    pub last_test_sent_at: Option<DateTime<FixedOffset>>,
+    /// The last test page this person answered on their current number.
+    pub last_test_ok_at: Option<DateTime<FixedOffset>>,
+    /// What became of the last test page, in words.
+    pub last_test_result: Option<String>,
+}
+
+impl OncallRow {
+    pub fn rota_member(&self) -> RotaMember {
+        RotaMember {
+            tier: self.tier,
+            active: self.active,
+            last_test_ok_at: self.last_test_ok_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromQueryResult, Serialize)]
@@ -103,17 +126,134 @@ pub struct SafetyConfigRow {
     pub support_line: Option<String>,
     pub escalate_tier2_after_s: i32,
     pub escalate_tier3_after_s: i32,
+    /// An unacknowledged incident is paged again this often.
+    pub repage_every_s: i32,
+    /// An acknowledged incident nobody has touched for this long goes back
+    /// to on-call.
+    pub stall_reminder_after_s: i32,
     pub updated_at: DateTime<FixedOffset>,
     pub updated_by: Option<String>,
+    pub driver_sos_enabled: bool,
+    pub driver_reports_enabled: bool,
+    pub response_owner: Option<String>,
+    pub staffed_hours: Option<serde_json::Value>,
+    pub page_out_of_hours: bool,
+    pub delayed_sos_page_max_s: i32,
+    pub high_ack_after_s: i32,
+    pub standard_ack_after_s: i32,
+    pub emergency_numbers: serde_json::Value,
+    pub numbers_verified_at: Option<DateTime<FixedOffset>>,
+    pub numbers_verified_by: Option<String>,
+    pub location_retention_days: i32,
+    pub case_retention_days: i32,
 }
 
-/// An `open` incident as the escalator sees it.
+impl SafetyConfigRow {
+    pub fn staffed_hours(&self) -> Option<StaffedHours> {
+        serde_json::from_value(self.staffed_hours.clone()?).ok()
+    }
+
+    /// Whether someone is watching now; `None` when hours are not set.
+    pub fn staffed_at(&self, now: DateTime<Utc>) -> Option<bool> {
+        self.staffed_hours().map(|h| h.covers(now))
+    }
+
+    pub fn emergency_numbers(&self) -> Vec<EmergencyNumber> {
+        serde_json::from_value(self.emergency_numbers.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmergencyNumber {
+    pub label: String,
+    pub number: String,
+}
+
+/// The driver half of the settings. Every field left out is left alone.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DriverSettingsUpdate {
+    pub driver_sos_enabled: Option<bool>,
+    pub driver_reports_enabled: Option<bool>,
+    pub response_owner: Option<String>,
+    pub staffed_hours: Option<StaffedHours>,
+    pub page_out_of_hours: Option<bool>,
+    pub delayed_sos_page_max_s: Option<i32>,
+    pub high_ack_after_s: Option<i32>,
+    pub standard_ack_after_s: Option<i32>,
+    pub emergency_numbers: Option<Vec<EmergencyNumber>>,
+    /// Someone rang the numbers being saved and they are right.
+    pub numbers_verified: Option<bool>,
+    pub location_retention_days: Option<i32>,
+    pub case_retention_days: Option<i32>,
+}
+
+/// An unacknowledged incident as the escalator sees it.
 #[derive(Debug, Clone, FromQueryResult)]
 pub struct EscalationCandidate {
     pub id: String,
     pub reopen_count: i32,
     pub snapshot: serde_json::Value,
     pub open_for_s: i64,
+    /// The rider pressed "I'm safe" before anyone acknowledged. They may
+    /// have been made to, so it keeps escalating.
+    pub rider_says_safe: bool,
+}
+
+/// An acknowledged incident that no agent has touched for `idle_s`.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct StalledIncident {
+    pub id: String,
+    pub reopen_count: i32,
+    pub snapshot: serde_json::Value,
+    pub assigned_name: Option<String>,
+    pub idle_s: i64,
+    /// Reminders already sent since an agent last did something.
+    pub reminders: i64,
+    pub since_last_reminder_s: Option<i64>,
+}
+
+/// Whose timeline a page is recorded on. The two have the same shape, so
+/// paging, its history and its outcomes are one piece of code for both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timeline {
+    RiderIncident,
+    DriverCase,
+}
+
+impl Timeline {
+    pub const ALL: [Self; 2] = [Self::RiderIncident, Self::DriverCase];
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::RiderIncident => "safety_incident_events",
+            Self::DriverCase => "safety_case_events",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::RiderIncident => "incident_id",
+            Self::DriverCase => "case_id",
+        }
+    }
+}
+
+/// A page whose calls have not been checked for an answer yet.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct UncheckedPage {
+    pub event_id: i64,
+    pub incident_id: String,
+    pub data: serde_json::Value,
+    pub age_s: i64,
+}
+
+/// A test page call that has not been checked for an answer yet.
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct UncheckedTest {
+    pub oncall_id: i32,
+    pub call_id: String,
+    pub age_s: i64,
 }
 
 /// The ride as the rider reports it, plus everything the snapshot needs.
@@ -203,6 +343,15 @@ impl LocationPing {
             && (-180.0..=180.0).contains(&self.lng)
             && self.accuracy_m.is_none_or(|a| a.is_finite() && a >= 0.0)
     }
+
+    /// When the fix was taken, if the device said so credibly. A time in the
+    /// future is a wrong clock, and tells us nothing about the fix's age.
+    pub fn sampled_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Option<DateTime<FixedOffset>> {
+        self.recorded_at.filter(|at| *at <= now + chrono::Duration::seconds(60))
+    }
 }
 
 /// The outcome of a rider trigger.
@@ -237,7 +386,7 @@ impl QueueFilter {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ConfigUpdate {
     pub enabled: Option<bool>,
     pub emergency_number: Option<String>,
@@ -245,6 +394,10 @@ pub struct ConfigUpdate {
     pub support_line: Option<String>,
     pub escalate_tier2_after_s: Option<i32>,
     pub escalate_tier3_after_s: Option<i32>,
+    #[serde(default)]
+    pub repage_every_s: Option<i32>,
+    #[serde(default)]
+    pub stall_reminder_after_s: Option<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -277,22 +430,25 @@ pub struct ProfileContactRow {
     pub safety_false_alarm_count: i32,
 }
 
-fn db_err(err: impl std::fmt::Display) -> AppError {
+pub(super) fn db_err(err: impl std::fmt::Display) -> AppError {
     AppError::DatabaseError(err.to_string())
 }
 
-fn conflict(err: TransitionError) -> AppError {
+pub(super) fn conflict(err: TransitionError) -> AppError {
     AppError::Conflict(err.0)
 }
 
-fn stmt(sql: &str, values: Vec<Value>) -> Statement {
+pub(super) fn stmt(sql: &str, values: Vec<Value>) -> Statement {
     Statement::from_sql_and_values(DbBackend::Postgres, sql, values)
 }
 
 /// Runs `f` in a READ COMMITTED transaction: waiters on a `FOR UPDATE` row
 /// lock queue and then read the winner's committed row, instead of aborting
 /// as they would under SERIALIZABLE (see `queries::promotions`).
-async fn read_committed<F, Fut, T>(db: &Database, f: F) -> Result<T, AppError>
+pub(super) async fn read_committed<F, Fut, T>(
+    db: &Database,
+    f: F,
+) -> Result<T, AppError>
 where
     F: FnOnce(DatabaseTransaction) -> Fut,
     Fut: Future<Output = (DatabaseTransaction, Result<T, AppError>)>,
@@ -363,14 +519,14 @@ async fn insert_location_in(
 ) -> Result<(), AppError> {
     conn.execute(stmt(
         "INSERT INTO safety_incident_locations \
-         (incident_id, lat, lng, accuracy_m, recorded_at) \
-         VALUES ($1, $2, $3, $4, COALESCE($5, NOW()))",
+         (incident_id, lat, lng, accuracy_m, recorded_at, sampled_at_known) \
+         VALUES ($1, $2, $3, $4, COALESCE($5, NOW()), $5 IS NOT NULL)",
         vec![
             incident_id.into(),
             ping.lat.into(),
             ping.lng.into(),
             ping.accuracy_m.into(),
-            ping.recorded_at.into(),
+            ping.sampled_at(Utc::now()).into(),
         ],
     ))
     .await
@@ -504,7 +660,7 @@ pub trait SafetyQueries {
         actor: &str,
         action: AgentAction,
         reference: Option<&str>,
-    ) -> impl Future<Output = Result<IncidentRow, AppError>> + Send;
+    ) -> impl Future<Output = Result<(IncidentStatus, IncidentRow), AppError>> + Send;
 
     fn resolve_incident(
         &self,
@@ -524,10 +680,71 @@ pub trait SafetyQueries {
         data: serde_json::Value,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
 
+    /// An event the system wrote, on either timeline.
+    fn insert_system_event(
+        &self,
+        timeline: Timeline,
+        id: &str,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
+
     fn escalation_candidates(
         &self,
         incident_id: Option<&str>,
     ) -> impl Future<Output = Result<Vec<EscalationCandidate>, AppError>> + Send;
+
+    /// What each tier has been through in paging round `round`.
+    fn tier_history(
+        &self,
+        timeline: Timeline,
+        id: &str,
+        round: i32,
+    ) -> impl Future<Output = Result<Vec<TierHistory>, AppError>> + Send;
+
+    /// Recent pages whose calls are not yet known to be answered or not.
+    fn unchecked_pages(
+        &self,
+        timeline: Timeline,
+        max_age_s: i64,
+    ) -> impl Future<Output = Result<Vec<UncheckedPage>, AppError>> + Send;
+
+    /// Records a page's outcome once, however many sweeps find it.
+    fn record_page_outcome(
+        &self,
+        timeline: Timeline,
+        page: &UncheckedPage,
+        answered: bool,
+        data: serde_json::Value,
+    ) -> impl Future<Output = Result<bool, AppError>> + Send;
+
+    fn stalled_incidents(
+        &self,
+        idle_s: i64,
+    ) -> impl Future<Output = Result<Vec<StalledIncident>, AppError>> + Send;
+
+    /// A test page went out. With a call it is not a success until the call
+    /// is answered.
+    fn record_test_sent(
+        &self,
+        oncall_id: i32,
+        call_id: Option<&str>,
+        ok: bool,
+        result: &str,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
+
+    fn unchecked_tests(
+        &self,
+    ) -> impl Future<Output = Result<Vec<UncheckedTest>, AppError>> + Send;
+
+    /// Settles a test call; ignored if a newer test replaced it.
+    fn record_test_outcome(
+        &self,
+        oncall_id: i32,
+        call_id: &str,
+        ok: bool,
+        result: &str,
+    ) -> impl Future<Output = Result<(), AppError>> + Send;
 
     /// Tiers already paged successfully in paging round `round`.
     fn paged_tiers(
@@ -562,12 +779,27 @@ pub trait SafetyQueries {
         &self,
     ) -> impl Future<Output = Result<SafetyConfigRow, AppError>> + Send;
 
+    fn update_driver_settings(
+        &self,
+        update: DriverSettingsUpdate,
+        actor: &str,
+    ) -> impl Future<Output = Result<SafetyConfigRow, AppError>> + Send;
+
     fn update_safety_config(
         &self,
         update: ConfigUpdate,
         actor: &str,
     ) -> impl Future<Output = Result<SafetyConfigRow, AppError>> + Send;
 }
+
+const CONFIG_COLUMNS: &str = "region, enabled, emergency_number, \
+    support_line, escalate_tier2_after_s, escalate_tier3_after_s, \
+    repage_every_s, stall_reminder_after_s, updated_at, updated_by, \
+    driver_sos_enabled, driver_reports_enabled, response_owner, \
+    staffed_hours, page_out_of_hours, delayed_sos_page_max_s, \
+    high_ack_after_s, standard_ack_after_s, emergency_numbers, \
+    numbers_verified_at, numbers_verified_by, location_retention_days, \
+    case_retention_days";
 
 /// The one region configured today.
 const REGION: &str = "default";
@@ -766,8 +998,9 @@ impl SafetyQueries for Database {
     ) -> Result<Vec<IncidentLocationRow>, AppError> {
         // The latest 500 in time order: plenty for a map trail.
         IncidentLocationRow::find_by_statement(stmt(
-            "SELECT lat, lng, accuracy_m, recorded_at FROM ( \
-                SELECT lat, lng, accuracy_m, recorded_at \
+            "SELECT lat, lng, accuracy_m, recorded_at, sampled_at_known \
+             FROM ( \
+                SELECT lat, lng, accuracy_m, recorded_at, sampled_at_known \
                 FROM safety_incident_locations WHERE incident_id = $1 \
                 ORDER BY recorded_at DESC LIMIT 500 \
              ) t ORDER BY recorded_at",
@@ -905,7 +1138,7 @@ impl SafetyQueries for Database {
         actor: &str,
         action: AgentAction,
         reference: Option<&str>,
-    ) -> Result<IncidentRow, AppError> {
+    ) -> Result<(IncidentStatus, IncidentRow), AppError> {
         let reference = clean_reference(reference)?;
         let (id, actor) = (incident_id.to_owned(), actor.to_owned());
         read_committed(self, |tx| async move {
@@ -913,7 +1146,8 @@ impl SafetyQueries for Database {
                 let row = lock_incident(&tx, &id)
                     .await?
                     .ok_or_else(|| AppError::NotFound("Incident not found".into()))?;
-                let to = on_action(row.status()?).map_err(conflict)?;
+                let from = row.status()?;
+                let to = on_action(from).map_err(conflict)?;
                 let police_ref = (action == AgentAction::CalledPolice)
                     .then(|| reference.clone())
                     .flatten();
@@ -942,7 +1176,7 @@ impl SafetyQueries for Database {
                     }),
                 )
                 .await?;
-                Ok(row)
+                Ok((from, row))
             }
             .await;
             (tx, result)
@@ -1040,15 +1274,39 @@ impl SafetyQueries for Database {
         .await
     }
 
+    async fn insert_system_event(
+        &self,
+        timeline: Timeline,
+        id: &str,
+        kind: &str,
+        data: serde_json::Value,
+    ) -> Result<(), AppError> {
+        self.conn()
+            .execute(stmt(
+                &format!(
+                    "INSERT INTO {} ({}, actor_type, kind, data) \
+                     VALUES ($1, 'system', $2, $3)",
+                    timeline.table(),
+                    timeline.key(),
+                ),
+                vec![id.into(), kind.into(), data.into()],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn escalation_candidates(
         &self,
         incident_id: Option<&str>,
     ) -> Result<Vec<EscalationCandidate>, AppError> {
         EscalationCandidate::find_by_statement(stmt(
             "SELECT id, reopen_count, snapshot, \
-                EXTRACT(EPOCH FROM (NOW() - opened_at))::int8 AS open_for_s \
+                EXTRACT(EPOCH FROM (NOW() - opened_at))::int8 AS open_for_s, \
+                status = 'rider_safe' AS rider_says_safe \
              FROM safety_incidents \
-             WHERE status = 'open' AND NOT is_drill \
+             WHERE status IN ('open', 'rider_safe') \
+               AND acknowledged_at IS NULL AND NOT is_drill \
                AND ($1::varchar IS NULL OR id = $1) \
              ORDER BY opened_at",
             vec![incident_id.map(str::to_owned).into()],
@@ -1056,6 +1314,213 @@ impl SafetyQueries for Database {
         .all(self.conn())
         .await
         .map_err(db_err)
+    }
+
+    async fn tier_history(
+        &self,
+        timeline: Timeline,
+        id: &str,
+        round: i32,
+    ) -> Result<Vec<TierHistory>, AppError> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            tier: i16,
+            since_paged_s: Option<i64>,
+            last_kind: String,
+        }
+        Ok(Row::find_by_statement(stmt(
+            &format!(
+                "SELECT (data->>'tier')::int2 AS tier, \
+                    EXTRACT(EPOCH FROM (NOW() - MAX(created_at) \
+                        FILTER (WHERE kind = 'paged')))::int8 \
+                        AS since_paged_s, \
+                    (ARRAY_AGG(kind ORDER BY id DESC))[1]::text AS last_kind \
+                 FROM {} \
+                 WHERE {} = $1 AND (data->>'round')::int4 = $2 \
+                   AND kind IN ('paged', 'page_failed', 'page_answered', \
+                                'page_unanswered') \
+                 GROUP BY 1",
+                timeline.table(),
+                timeline.key(),
+            ),
+            vec![id.into(), round.into()],
+        ))
+        .all(self.conn())
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|r| TierHistory {
+            tier: r.tier,
+            since_paged_s: r.since_paged_s,
+            unreached: matches!(
+                r.last_kind.as_str(),
+                "page_failed" | "page_unanswered"
+            ),
+        })
+        .collect())
+    }
+
+    async fn unchecked_pages(
+        &self,
+        timeline: Timeline,
+        max_age_s: i64,
+    ) -> Result<Vec<UncheckedPage>, AppError> {
+        UncheckedPage::find_by_statement(stmt(
+            &format!(
+                "SELECT e.id AS event_id, e.{key} AS incident_id, e.data, \
+                    EXTRACT(EPOCH FROM (NOW() - e.created_at))::int8 AS age_s \
+                 FROM {table} e \
+                 WHERE e.kind = 'paged' AND e.created_at > \
+                       NOW() - make_interval(secs => $1::float8) \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM {table} o \
+                     WHERE o.{key} = e.{key} \
+                       AND o.kind IN ('page_answered', 'page_unanswered') \
+                       AND (o.data->>'page_event_id')::int8 = e.id) \
+                 ORDER BY e.id",
+                key = timeline.key(),
+                table = timeline.table(),
+            ),
+            vec![(max_age_s as f64).into()],
+        ))
+        .all(self.conn())
+        .await
+        .map_err(db_err)
+    }
+
+    async fn record_page_outcome(
+        &self,
+        timeline: Timeline,
+        page: &UncheckedPage,
+        answered: bool,
+        data: serde_json::Value,
+    ) -> Result<bool, AppError> {
+        let kind = if answered {
+            "page_answered"
+        } else {
+            "page_unanswered"
+        };
+        let done = self
+            .conn()
+            .execute(stmt(
+                &format!(
+                    "INSERT INTO {table} ({key}, actor_type, kind, data) \
+                     SELECT $1, 'system', $2, $3 \
+                     WHERE NOT EXISTS ( \
+                       SELECT 1 FROM {table} \
+                       WHERE {key} = $1 \
+                         AND kind IN ('page_answered', 'page_unanswered') \
+                         AND (data->>'page_event_id')::int8 = $4)",
+                    key = timeline.key(),
+                    table = timeline.table(),
+                ),
+                vec![
+                    page.incident_id.clone().into(),
+                    kind.into(),
+                    data.into(),
+                    page.event_id.into(),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn stalled_incidents(
+        &self,
+        idle_s: i64,
+    ) -> Result<Vec<StalledIncident>, AppError> {
+        StalledIncident::find_by_statement(stmt(
+            "SELECT i.id, i.reopen_count, i.snapshot, i.assigned_name, \
+                EXTRACT(EPOCH FROM (NOW() - a.at))::int8 AS idle_s, \
+                r.n AS reminders, \
+                EXTRACT(EPOCH FROM (NOW() - r.at))::int8 \
+                    AS since_last_reminder_s \
+             FROM safety_incidents i \
+             CROSS JOIN LATERAL ( \
+                SELECT COALESCE(MAX(created_at), i.acknowledged_at) AS at \
+                FROM safety_incident_events \
+                WHERE incident_id = i.id AND actor_type = 'admin' \
+             ) a \
+             CROSS JOIN LATERAL ( \
+                SELECT COUNT(*) AS n, MAX(created_at) AS at \
+                FROM safety_incident_events \
+                WHERE incident_id = i.id AND kind = 'stall_reminder' \
+                  AND created_at > a.at \
+             ) r \
+             WHERE i.status IN ('acknowledged', 'in_progress', 'rider_safe') \
+               AND i.acknowledged_at IS NOT NULL AND NOT i.is_drill \
+               AND a.at <= NOW() - make_interval(secs => $1::float8) \
+             ORDER BY a.at",
+            vec![(idle_s as f64).into()],
+        ))
+        .all(self.conn())
+        .await
+        .map_err(db_err)
+    }
+
+    async fn record_test_sent(
+        &self,
+        oncall_id: i32,
+        call_id: Option<&str>,
+        ok: bool,
+        result: &str,
+    ) -> Result<(), AppError> {
+        self.conn()
+            .execute(stmt(
+                "UPDATE safety_oncall SET last_test_sent_at = NOW(), \
+                    last_test_call_id = $2, last_test_result = LEFT($4, 64), \
+                    last_test_ok_at = CASE WHEN $3 THEN NOW() \
+                        ELSE last_test_ok_at END \
+                 WHERE id = $1",
+                vec![
+                    oncall_id.into(),
+                    call_id.map(str::to_owned).into(),
+                    ok.into(),
+                    result.into(),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn unchecked_tests(&self) -> Result<Vec<UncheckedTest>, AppError> {
+        UncheckedTest::find_by_statement(stmt(
+            "SELECT id AS oncall_id, last_test_call_id AS call_id, \
+                EXTRACT(EPOCH FROM (NOW() - last_test_sent_at))::int8 AS age_s \
+             FROM safety_oncall WHERE last_test_call_id IS NOT NULL",
+            vec![],
+        ))
+        .all(self.conn())
+        .await
+        .map_err(db_err)
+    }
+
+    async fn record_test_outcome(
+        &self,
+        oncall_id: i32,
+        call_id: &str,
+        ok: bool,
+        result: &str,
+    ) -> Result<(), AppError> {
+        self.conn()
+            .execute(stmt(
+                "UPDATE safety_oncall SET last_test_call_id = NULL, \
+                    last_test_result = LEFT($4, 64), \
+                    last_test_ok_at = CASE WHEN $3 THEN NOW() \
+                        ELSE last_test_ok_at END \
+                 WHERE id = $1 AND last_test_call_id = $2",
+                vec![
+                    oncall_id.into(),
+                    call_id.into(),
+                    ok.into(),
+                    result.into(),
+                ],
+            ))
+            .await
+            .map_err(db_err)?;
+        Ok(())
     }
 
     async fn paged_tiers(
@@ -1088,9 +1553,11 @@ impl SafetyQueries for Database {
         active_only: bool,
     ) -> Result<Vec<OncallRow>, AppError> {
         OncallRow::find_by_statement(stmt(
-            "SELECT id, name, phone, tier, active FROM safety_oncall \
-             WHERE ($1::int2 IS NULL OR tier = $1) AND (active OR NOT $2) \
-             ORDER BY tier, name",
+            &format!(
+                "SELECT {ONCALL_COLUMNS} FROM safety_oncall \
+                 WHERE ($1::int2 IS NULL OR tier = $1) AND (active OR NOT $2) \
+                 ORDER BY tier, name"
+            ),
             vec![tier.into(), active_only.into()],
         ))
         .all(self.conn())
@@ -1103,7 +1570,9 @@ impl SafetyQueries for Database {
         id: i32,
     ) -> Result<Option<OncallRow>, AppError> {
         OncallRow::find_by_statement(stmt(
-            "SELECT id, name, phone, tier, active FROM safety_oncall WHERE id = $1",
+            &format!(
+                "SELECT {ONCALL_COLUMNS} FROM safety_oncall WHERE id = $1"
+            ),
             vec![id.into()],
         ))
         .one(self.conn())
@@ -1119,8 +1588,10 @@ impl SafetyQueries for Database {
         let phone = normalise_phone(&input.phone)?;
         check_tier(input.tier)?;
         OncallRow::find_by_statement(stmt(
-            "INSERT INTO safety_oncall (name, phone, tier, active) \
-             VALUES ($1, $2, $3, $4) RETURNING id, name, phone, tier, active",
+            &format!(
+                "INSERT INTO safety_oncall (name, phone, tier, active) \
+                 VALUES ($1, $2, $3, $4) RETURNING {ONCALL_COLUMNS}"
+            ),
             vec![
                 name.into(),
                 phone.into(),
@@ -1145,10 +1616,21 @@ impl SafetyQueries for Database {
             check_tier(tier)?;
         }
         OncallRow::find_by_statement(stmt(
-            "UPDATE safety_oncall SET name = COALESCE($2, name), \
-                phone = COALESCE($3, phone), tier = COALESCE($4, tier), \
-                active = COALESCE($5, active), updated_at = NOW() \
-             WHERE id = $1 RETURNING id, name, phone, tier, active",
+            // A new number has not been proved to ring anyone yet.
+            &format!(
+                "UPDATE safety_oncall SET name = COALESCE($2, name), \
+                    phone = COALESCE($3, phone), tier = COALESCE($4, tier), \
+                    active = COALESCE($5, active), updated_at = NOW(), \
+                    last_test_ok_at = CASE WHEN phone <> COALESCE($3, phone) \
+                        THEN NULL ELSE last_test_ok_at END, \
+                    last_test_call_id = CASE \
+                        WHEN phone <> COALESCE($3, phone) \
+                        THEN NULL ELSE last_test_call_id END, \
+                    last_test_result = CASE \
+                        WHEN phone <> COALESCE($3, phone) \
+                        THEN NULL ELSE last_test_result END \
+                 WHERE id = $1 RETURNING {ONCALL_COLUMNS}"
+            ),
             vec![
                 id.into(),
                 name.into(),
@@ -1165,15 +1647,100 @@ impl SafetyQueries for Database {
 
     async fn safety_config(&self) -> Result<SafetyConfigRow, AppError> {
         SafetyConfigRow::find_by_statement(stmt(
-            "SELECT region, enabled, emergency_number, support_line, \
-                escalate_tier2_after_s, escalate_tier3_after_s, updated_at, \
-                updated_by \
-             FROM safety_config WHERE region = $1",
+            &format!(
+                "SELECT {CONFIG_COLUMNS} FROM safety_config WHERE region = $1"
+            ),
             vec![REGION.into()],
         ))
         .one(self.conn())
         .await
         .map_err(db_err)?
+        .ok_or_else(|| {
+            AppError::InternalError("safety_config has no default row".into())
+        })
+    }
+
+    async fn update_driver_settings(
+        &self,
+        update: DriverSettingsUpdate,
+        actor: &str,
+    ) -> Result<SafetyConfigRow, AppError> {
+        if let Some(hours) = &update.staffed_hours {
+            hours.validate().map_err(AppError::ValidationError)?;
+        }
+        let numbers =
+            update.emergency_numbers.map(clean_numbers).transpose()?;
+        let owner = update
+            .response_owner
+            .map(|o| o.trim().chars().take(80).collect::<String>());
+        let json = |v: Option<serde_json::Value>| Value::Json(v.map(Box::new));
+        let hours = update
+            .staffed_hours
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| AppError::InternalError(e.to_string()))?;
+        SafetyConfigRow::find_by_statement(stmt(
+            &format!(
+                "UPDATE safety_config SET \
+                    driver_sos_enabled = COALESCE($2, driver_sos_enabled), \
+                    driver_reports_enabled = \
+                        COALESCE($3, driver_reports_enabled), \
+                    response_owner = COALESCE($4, response_owner), \
+                    staffed_hours = COALESCE($5, staffed_hours), \
+                    page_out_of_hours = COALESCE($6, page_out_of_hours), \
+                    delayed_sos_page_max_s = \
+                        COALESCE($7, delayed_sos_page_max_s), \
+                    high_ack_after_s = COALESCE($8, high_ack_after_s), \
+                    standard_ack_after_s = \
+                        COALESCE($9, standard_ack_after_s), \
+                    emergency_numbers = COALESCE($10, emergency_numbers), \
+                    numbers_verified_at = CASE \
+                        WHEN $11 THEN NOW() \
+                        WHEN $10 IS DISTINCT FROM NULL \
+                             AND $10 <> emergency_numbers THEN NULL \
+                        ELSE numbers_verified_at END, \
+                    numbers_verified_by = CASE \
+                        WHEN $11 THEN $14 \
+                        WHEN $10 IS DISTINCT FROM NULL \
+                             AND $10 <> emergency_numbers THEN NULL \
+                        ELSE numbers_verified_by END, \
+                    location_retention_days = \
+                        COALESCE($12, location_retention_days), \
+                    case_retention_days = \
+                        COALESCE($13, case_retention_days), \
+                    updated_at = NOW(), updated_by = $14 \
+                 WHERE region = $1 RETURNING {CONFIG_COLUMNS}"
+            ),
+            vec![
+                REGION.into(),
+                update.driver_sos_enabled.into(),
+                update.driver_reports_enabled.into(),
+                owner.into(),
+                json(hours),
+                update.page_out_of_hours.into(),
+                update.delayed_sos_page_max_s.into(),
+                update.high_ack_after_s.into(),
+                update.standard_ack_after_s.into(),
+                json(numbers),
+                (update.numbers_verified == Some(true)).into(),
+                update.location_retention_days.into(),
+                update.case_retention_days.into(),
+                actor.into(),
+            ],
+        ))
+        .one(self.conn())
+        .await
+        .map_err(|err| {
+            if err.to_string().contains("safety_config_driver_limits_ck") {
+                AppError::ValidationError(
+                    "Times must be positive, and cases must be kept at least \
+                     as long as their locations"
+                        .into(),
+                )
+            } else {
+                db_err(err)
+            }
+        })?
         .ok_or_else(|| {
             AppError::InternalError("safety_config has no default row".into())
         })
@@ -1196,16 +1763,19 @@ impl SafetyQueries for Database {
             Some(s) => (true, Some(normalise_phone(s)?)),
         };
         SafetyConfigRow::find_by_statement(stmt(
-            "UPDATE safety_config SET enabled = COALESCE($2, enabled), \
+            &format!(
+                "UPDATE safety_config SET enabled = COALESCE($2, enabled), \
                 emergency_number = COALESCE($3, emergency_number), \
                 support_line = CASE WHEN $4 THEN $5 ELSE support_line END, \
                 escalate_tier2_after_s = COALESCE($6, escalate_tier2_after_s), \
                 escalate_tier3_after_s = COALESCE($7, escalate_tier3_after_s), \
-                updated_at = NOW(), updated_by = $8 \
+                updated_at = NOW(), updated_by = $8, \
+                repage_every_s = COALESCE($9, repage_every_s), \
+                stall_reminder_after_s = \
+                    COALESCE($10, stall_reminder_after_s) \
              WHERE region = $1 \
-             RETURNING region, enabled, emergency_number, support_line, \
-                escalate_tier2_after_s, escalate_tier3_after_s, updated_at, \
-                updated_by",
+             RETURNING {CONFIG_COLUMNS}"
+            ),
             vec![
                 REGION.into(),
                 update.enabled.into(),
@@ -1215,6 +1785,8 @@ impl SafetyQueries for Database {
                 update.escalate_tier2_after_s.into(),
                 update.escalate_tier3_after_s.into(),
                 actor.into(),
+                update.repage_every_s.into(),
+                update.stall_reminder_after_s.into(),
             ],
         ))
         .one(self.conn())
@@ -1224,6 +1796,13 @@ impl SafetyQueries for Database {
             if err.to_string().contains("safety_config_escalation_ck") {
                 AppError::ValidationError(
                     "Tier 3 must come after tier 2, and both after 0 s".into(),
+                )
+            } else if err.to_string().contains("safety_config_repage_ck")
+                || err.to_string().contains("safety_config_stall_ck")
+            {
+                AppError::ValidationError(
+                    "Repeat pages and reminders need at least 60 s between them"
+                        .into(),
                 )
             } else {
                 db_err(err)
@@ -1375,6 +1954,27 @@ fn check_tier(tier: i16) -> Result<(), AppError> {
     } else {
         Err(AppError::ValidationError("Tier must be 1, 2 or 3".into()))
     }
+}
+
+fn clean_numbers(
+    numbers: Vec<EmergencyNumber>,
+) -> Result<serde_json::Value, AppError> {
+    if !(1..=6).contains(&numbers.len()) {
+        return Err(AppError::ValidationError(
+            "Between 1 and 6 emergency numbers are needed".into(),
+        ));
+    }
+    let cleaned = numbers
+        .into_iter()
+        .map(|n| {
+            Ok(EmergencyNumber {
+                label: clean_name(&n.label)?,
+                number: clean_short_number(&n.number)?,
+            })
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+    serde_json::to_value(cleaned)
+        .map_err(|e| AppError::InternalError(e.to_string()))
 }
 
 /// Short codes like 999 and 112, or a full number.

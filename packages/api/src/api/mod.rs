@@ -5,6 +5,7 @@ pub mod captain;
 pub mod customer;
 pub mod docs;
 pub mod driver;
+pub mod driver_safety;
 pub mod nearby_drivers;
 pub mod online_time;
 pub mod payouts;
@@ -18,6 +19,7 @@ pub mod ride_fare;
 pub mod ride_request;
 pub mod rides;
 pub mod safety;
+pub mod trip_share;
 pub mod two_factor;
 pub mod wallet;
 
@@ -26,6 +28,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    handler::Handler,
     middleware as axum_mw,
     routing::{delete, get, post, put},
 };
@@ -387,6 +390,52 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             "/api/safety/config",
             get(safety::rider_config).layer(user_layer.clone()),
         )
+        // Driver safety cases. Send SOS is NOT rate-limited, as above.
+        .route("/api/driver/safety/sos", post(driver_safety::send_sos))
+        .route(
+            "/api/driver/safety/reports",
+            post(driver_safety::send_report).layer(expensive_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/cases",
+            get(driver_safety::my_cases).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/cases/{id}",
+            get(driver_safety::my_case).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/cases/{id}/details",
+            post(driver_safety::add_details).layer(expensive_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/cases/{id}/location",
+            post(driver_safety::add_location).layer(high_freq_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/cases/{id}/safe",
+            post(driver_safety::mark_safe).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/trips",
+            get(driver_safety::my_trips).layer(user_layer.clone()),
+        )
+        .route(
+            "/api/driver/safety/config",
+            get(driver_safety::driver_config).layer(user_layer.clone()),
+        )
+        // Share my trip: the driver's side.
+        .route(
+            "/api/driver/safety/shares",
+            // Each method its own limiter: `MethodRouter::layer` would wrap
+            // both.
+            post(trip_share::create.layer(expensive_layer.clone()))
+                .get(trip_share::list.layer(user_layer.clone())),
+        )
+        .route(
+            "/api/driver/safety/shares/{id}",
+            delete(trip_share::stop).layer(user_layer.clone()),
+        )
         // Driver referral programme + the wallet cash rewards land in.
         .route(
             "/driver/referral/code",
@@ -465,6 +514,23 @@ pub fn auth_handlers(ctx: Arc<APIContext>) -> Router {
             "/api/2fa/verify",
             post(two_factor::verify_otp).layer(auth_layer),
         )
+}
+
+/// Share my trip: the public viewer. No sign-in; the token is in the body,
+/// never the URL. One per-IP limiter for the page and its polling.
+pub fn share_handlers(ctx: Arc<APIContext>) -> Router {
+    let proxies = ctx.config.parsed_trusted_proxies();
+    let layer = axum_mw::from_fn_with_state(
+        RateLimitState::new(ctx, Policy::share_view())
+            .with_trusted_proxies(proxies),
+        rate_limit,
+    );
+    Router::new()
+        .route("/share", get(trip_share::page))
+        .route("/share/page.js", get(trip_share::script))
+        .route("/share/page.css", get(trip_share::style))
+        .route("/api/share/view", post(trip_share::view))
+        .layer(layer)
 }
 
 /// Empty handler for OPTIONS routes

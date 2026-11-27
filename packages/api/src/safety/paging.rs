@@ -9,13 +9,16 @@
 //!   out, so the dashboard shows it even if the provider is down.
 //! * **Re-read before acting.** The sweep loads the current `open` incidents;
 //!   one acknowledged in the meantime is simply not in the list.
-//! * **Once per tier per round.** A successful page is a `paged` event keyed
-//!   by `(tier, round)`; a tier with one is never paged again in that round.
-//!   A short Redis lock stops two API instances (or the immediate page and a
+//! * **Paged until acknowledged.** A page is a `paged` event keyed by
+//!   `(tier, round)`. `schedule::tiers_to_page` repeats it for as long as
+//!   nobody acknowledges, and brings the next tier forward when a tier's
+//!   calls go unanswered. A short Redis lock stops two API instances (or the immediate page and a
 //!   sweep) from sending the same page twice while it is in flight.
 //! * **Every channel, every person.** Each page is tried on every configured
 //!   channel (`SAFETY_PAGE_CHANNELS`, default `call,sms`) for each person, and
-//!   the tier counts as paged if any of them got through. One channel being
+//!   the page counts as sent if any of them got through. Sent is not
+//!   answered: the sweep reads each call back (`page_answered` /
+//!   `page_unanswered`). One channel being
 //!   down (Twilio SMS has no route to Kenya on our account) never stops the
 //!   other.
 //! * **Failures are loud.** A page nobody received is logged at `error` and
@@ -23,32 +26,44 @@
 //!   lock then expires and the next sweep retries, about once a minute.
 
 use std::sync::Arc;
-use std::time::Duration;
 
+use chrono::Utc;
 use serde::Serialize;
 use sms_api::{
     AfricasTalkingClient, SmsMessage, SmsReceipt, SmsSender, TwilioClient,
 };
 use tracing::{error, info, warn};
 use utils::gen_strings::ulid_string;
-use utils::http_reqwest::ReqwClient;
 
 use crate::APIContext;
 use crate::config::config::SafetySmsProvider;
 use crate::queries::safety::{
-    EscalationCandidate, OncallRow, SafetyConfigRow, SafetyQueries,
+    EscalationCandidate, OncallRow, SafetyConfigRow, SafetyQueries, Timeline,
+    UncheckedPage,
 };
+use crate::queries::safety_cases;
+use crate::safety::cases::{self, CaseKind};
+use crate::safety::schedule::{
+    PageTimings, go_live_problems, stall_reminder_due, stall_reminder_tiers,
+    tiers_to_page,
+};
+use crate::safety::voice::{CallOutcome, DEFAULT_API_BASE, TwilioVoice};
 use crate::safety::{
-    IncidentSnapshot, PageChannel, due_tiers, page_channels, page_message,
-    page_speech, rider_safe_message, rider_safe_speech, test_speech,
+    IncidentSnapshot, PageChannel, page_channels, page_message, page_speech,
+    rider_safe_message, rider_safe_speech, stalled_message, stalled_speech,
+    test_speech,
 };
 
 /// How long an in-flight page holds its lock. Also the retry interval after
 /// a failed page, since the lock is left to expire rather than released.
 const PAGE_LOCK_SECS: i64 = 60;
 
-/// How long Twilio lets an on-call phone ring before giving up.
-const CALL_RING_SECS: u32 = 30;
+/// A call still not settled after this long is treated as unanswered.
+const CALL_OUTCOME_DEADLINE_S: i64 = 5 * 60;
+
+/// How far back the sweep looks for calls to check. Past the deadline by a
+/// margin, so an outage does not leave a page's outcome unrecorded.
+const CALL_OUTCOME_WINDOW_S: i64 = 30 * 60;
 
 /// What a page says, written once for each channel.
 pub struct PageContent {
@@ -79,11 +94,16 @@ pub struct RecipientResult {
     pub channels: Vec<ChannelResult>,
 }
 
-/// Pages whatever is due for `open` incidents: all of them (the sweep), or
-/// just one (right after it opened). Never returns an error: every failure is
-/// logged and recorded on the incident, and retried by the next sweep.
-pub async fn escalate(ctx: &Arc<APIContext>, incident_id: Option<&str>) {
-    let config = match ctx.db.safety_config().await {
+/// The thing being paged about, on whichever timeline it lives.
+struct Subject<'a> {
+    timeline: Timeline,
+    id: &'a str,
+    round: i32,
+    open_for_s: i64,
+}
+
+async fn load_config(ctx: &APIContext) -> SafetyConfigRow {
+    match ctx.db.safety_config().await {
         Ok(config) => config,
         Err(err) => {
             // Page anyway, with the default timings: a missing config row
@@ -91,7 +111,14 @@ pub async fn escalate(ctx: &Arc<APIContext>, incident_id: Option<&str>) {
             error!(tag = "safety", error = ?err, "No safety config; using defaults");
             default_config()
         }
-    };
+    }
+}
+
+/// Pages whatever is due for unacknowledged rider incidents: all of them (the
+/// sweep), or just one (right after it opened). Never returns an error: every
+/// failure is logged and recorded, and retried by the next sweep.
+pub async fn escalate(ctx: &Arc<APIContext>, incident_id: Option<&str>) {
+    let config = load_config(ctx).await;
     let candidates = match ctx.db.escalation_candidates(incident_id).await {
         Ok(c) => c,
         Err(err) => {
@@ -109,116 +136,568 @@ async fn escalate_incident(
     incident: &EscalationCandidate,
     config: &SafetyConfigRow,
 ) {
-    let due = due_tiers(
-        incident.open_for_s,
-        config.escalate_tier2_after_s.into(),
-        config.escalate_tier3_after_s.into(),
-    );
-    let done =
-        match ctx.db.paged_tiers(&incident.id, incident.reopen_count).await {
-            Ok(done) => done,
-            Err(err) => {
-                // Better a duplicate page than a missed one.
-                error!(tag = "safety", incident_id = %incident.id, error = ?err,
-                "Cannot read paging history; paging every due tier");
-                Vec::new()
-            }
+    let snapshot: IncidentSnapshot =
+        serde_json::from_value(incident.snapshot.clone()).unwrap_or_default();
+    let subject = Subject {
+        timeline: Timeline::RiderIncident,
+        id: &incident.id,
+        round: incident.reopen_count,
+        open_for_s: incident.open_for_s,
+    };
+    page_due(ctx, &subject, config, |tier| PageContent {
+        sms: page_message(
+            &incident.id,
+            tier,
+            &snapshot,
+            incident.rider_says_safe,
+            &ctx.config.safety_admin_url,
+        ),
+        speech: page_speech(
+            tier,
+            &snapshot,
+            incident.rider_says_safe,
+            incident.open_for_s,
+            next_tier_in(tier, incident.open_for_s, config),
+        ),
+    })
+    .await;
+}
+
+/// Pages whatever is due for unacknowledged urgent driver cases, as
+/// [`escalate`] does for riders.
+pub async fn escalate_cases(ctx: &Arc<APIContext>, case_id: Option<&str>) {
+    let config = load_config(ctx).await;
+    let staffed = config.staffed_at(Utc::now());
+    let urgent = match safety_cases::urgent_unacknowledged(&ctx.db, case_id)
+        .await
+    {
+        Ok(urgent) => urgent,
+        Err(err) => {
+            error!(tag = "safety", error = ?err, "CRITICAL: cannot load urgent driver cases to page");
+            return;
+        }
+    };
+    for case in &urgent {
+        if !cases::should_page(
+            case.waited_s,
+            config.delayed_sos_page_max_s.into(),
+            staffed,
+            config.page_out_of_hours,
+        ) {
+            continue;
+        }
+        let kind = case.kind.parse().unwrap_or(CaseKind::Sos);
+        let subject = Subject {
+            timeline: Timeline::DriverCase,
+            id: &case.id,
+            round: case.reopen_count,
+            open_for_s: case.open_for_s,
         };
-    for tier in due.into_iter().filter(|t| !done.contains(t)) {
-        page_tier(ctx, incident, tier, config).await;
+        let paged = page_due(ctx, &subject, &config, |tier| PageContent {
+            sms: cases::case_page_message(
+                &case.id,
+                tier,
+                kind,
+                case.waited_s,
+                case.driver_says_safe,
+                &ctx.config.safety_admin_url,
+            ),
+            speech: cases::case_page_speech(
+                &case.reference,
+                tier,
+                kind,
+                case.waited_s,
+                case.driver_says_safe,
+                case.open_for_s,
+            ),
+        })
+        .await;
+        // Going past tier 1 is an escalation, and is recorded as one.
+        let level = paged.into_iter().max().unwrap_or(1) - 1;
+        if level > case.escalation_level {
+            auto_escalate(ctx, &case.id, level).await;
+        }
     }
 }
 
+async fn auto_escalate(ctx: &APIContext, case_id: &str, level: i16) -> bool {
+    match safety_cases::escalate_to(
+        &ctx.db,
+        case_id,
+        level,
+        "not acknowledged in time",
+    )
+    .await
+    {
+        Ok(moved) => moved,
+        Err(err) => {
+            error!(tag = "safety", case_id, error = ?err, "Cannot record an escalation");
+            false
+        }
+    }
+}
+
+/// Escalates non-urgent cases nobody acknowledged in time, and tells tier 1.
+/// Waits for staffed hours: nobody is woken for these.
+pub async fn escalate_overdue_cases(ctx: &Arc<APIContext>) {
+    let config = load_config(ctx).await;
+    if config.staffed_at(Utc::now()) == Some(false) {
+        return;
+    }
+    let overdue = match safety_cases::overdue(
+        &ctx.db,
+        config.high_ack_after_s.into(),
+        config.standard_ack_after_s.into(),
+    )
+    .await
+    {
+        Ok(overdue) => overdue,
+        Err(err) => {
+            error!(tag = "safety", error = ?err, "Cannot load overdue driver cases");
+            return;
+        }
+    };
+    for case in &overdue {
+        // Moving the level first makes this happen once.
+        if auto_escalate(ctx, &case.id, 1).await {
+            notify_escalated(ctx, &case.id, &case.reference, 1).await;
+        }
+    }
+}
+
+/// Tells one tier that a case has been escalated to it.
+pub async fn notify_escalated(
+    ctx: &Arc<APIContext>,
+    case_id: &str,
+    reference: &str,
+    tier: i16,
+) {
+    let content = PageContent {
+        sms: cases::case_escalated_message(
+            case_id,
+            &ctx.config.safety_admin_url,
+        ),
+        speech: cases::case_escalated_speech(reference),
+    };
+    let people = match ctx.db.oncall(Some(tier), true).await {
+        Ok(people) => people,
+        Err(err) => {
+            error!(tag = "safety", case_id, tier, error = ?err, "Cannot load on-call");
+            Vec::new()
+        }
+    };
+    let results = deliver(ctx, &people, &content).await;
+    let delivered = results.iter().any(|r| r.delivered);
+    let reason = if people.is_empty() {
+        "no_active_oncall".to_string()
+    } else {
+        failure_summary(&results)
+    };
+    if !delivered {
+        error!(
+            tag = "safety",
+            case_id,
+            tier,
+            reason,
+            "Failed to tell on-call about an escalated case"
+        );
+    }
+    let kind = if delivered {
+        "escalation_notified"
+    } else {
+        "escalation_notify_failed"
+    };
+    let data = serde_json::json!({
+        "tier": tier,
+        "recipients": results,
+        "reason": (!delivered).then_some(reason),
+    });
+    if let Err(err) = ctx
+        .db
+        .insert_system_event(Timeline::DriverCase, case_id, kind, data)
+        .await
+    {
+        error!(tag = "safety", case_id, error = ?err, "Failed to record an escalation notice");
+    }
+}
+
+/// Pages every due tier; returns those that were.
+async fn page_due(
+    ctx: &Arc<APIContext>,
+    subject: &Subject<'_>,
+    config: &SafetyConfigRow,
+    content: impl Fn(i16) -> PageContent,
+) -> Vec<i16> {
+    let history = match ctx
+        .db
+        .tier_history(subject.timeline, subject.id, subject.round)
+        .await
+    {
+        Ok(history) => history,
+        Err(err) => {
+            // Better a duplicate page than a missed one.
+            error!(tag = "safety", incident_id = subject.id, error = ?err,
+                "Cannot read paging history; paging every due tier");
+            Vec::new()
+        }
+    };
+    let timings = PageTimings {
+        tier2_after_s: config.escalate_tier2_after_s.into(),
+        tier3_after_s: config.escalate_tier3_after_s.into(),
+        repage_every_s: config.repage_every_s.into(),
+    };
+    let mut paged = Vec::new();
+    for tier in tiers_to_page(subject.open_for_s, timings, &history) {
+        if page_tier(ctx, subject, tier, &content(tier)).await {
+            paged.push(tier);
+        }
+    }
+    paged
+}
+
+/// Reads back the calls of recent pages and test pages: did a person answer?
+pub async fn check_answers(ctx: &Arc<APIContext>) {
+    for timeline in Timeline::ALL {
+        match ctx.db.unchecked_pages(timeline, CALL_OUTCOME_WINDOW_S).await {
+            Ok(pages) => {
+                futures::future::join_all(
+                    pages.iter().map(|page| check_page(ctx, timeline, page)),
+                )
+                .await;
+            }
+            Err(err) => {
+                error!(tag = "safety", error = ?err, "Cannot load pages to check");
+            }
+        }
+    }
+
+    let tests = match ctx.db.unchecked_tests().await {
+        Ok(tests) => tests,
+        Err(err) => {
+            error!(tag = "safety", error = ?err, "Cannot load test pages to check");
+            return;
+        }
+    };
+    for test in tests {
+        let (ok, result) = match call_outcome(ctx, &test.call_id).await {
+            Ok(CallOutcome::Answered) => (true, "answered".to_string()),
+            Ok(CallOutcome::Unanswered(why)) => (false, why),
+            Ok(CallOutcome::Pending) | Err(_)
+                if test.age_s < CALL_OUTCOME_DEADLINE_S =>
+            {
+                continue;
+            }
+            Ok(CallOutcome::Pending) => (false, "no answer seen".to_string()),
+            Err(reason) => (false, reason),
+        };
+        if let Err(err) = ctx
+            .db
+            .record_test_outcome(test.oncall_id, &test.call_id, ok, &result)
+            .await
+        {
+            error!(tag = "safety", oncall_id = test.oncall_id, error = ?err,
+                "Cannot record a test page outcome");
+        }
+    }
+}
+
+/// A recipient of a past page and their call, read back off the timeline.
+fn page_calls(data: &serde_json::Value) -> Vec<(String, String)> {
+    let recipients = data["recipients"].as_array();
+    recipients
+        .into_iter()
+        .flatten()
+        .flat_map(|r| {
+            let name = r["name"].as_str().unwrap_or("?").to_string();
+            r["channels"].as_array().into_iter().flatten().filter_map(
+                move |c| {
+                    (c["channel"] == "call" && c["ok"] == true)
+                        .then(|| c["id"].as_str())
+                        .flatten()
+                        .map(|id| (name.clone(), id.to_string()))
+                },
+            )
+        })
+        .collect()
+}
+
+async fn check_page(
+    ctx: &Arc<APIContext>,
+    timeline: Timeline,
+    page: &UncheckedPage,
+) {
+    let calls = page_calls(&page.data);
+    if calls.is_empty() {
+        return; // SMS only: there is nothing to have answered.
+    }
+    let mut answered_by = Vec::new();
+    let mut unanswered = Vec::new();
+    let mut pending = false;
+    for (name, call_id) in &calls {
+        match call_outcome(ctx, call_id).await {
+            Ok(CallOutcome::Answered) => answered_by.push(name.clone()),
+            Ok(CallOutcome::Unanswered(why)) => {
+                unanswered.push(format!("{name}: {why}"));
+            }
+            Ok(CallOutcome::Pending) => pending = true,
+            Err(reason) => {
+                warn!(tag = "safety", incident_id = %page.incident_id, reason,
+                    "Cannot read a page call back; will retry");
+                pending = true;
+            }
+        }
+    }
+    let answered = !answered_by.is_empty();
+    if !answered && pending && page.age_s < CALL_OUTCOME_DEADLINE_S {
+        return;
+    }
+    let data = serde_json::json!({
+        "page_event_id": page.event_id,
+        "tier": page.data["tier"],
+        "round": page.data["round"],
+        "answered_by": answered_by,
+        "unanswered": unanswered,
+    });
+    match ctx.db.record_page_outcome(timeline, page, answered, data).await {
+        Ok(true) if !answered => {
+            warn!(tag = "safety", incident_id = %page.incident_id,
+                tier = %page.data["tier"],
+                "Nobody answered a safety page; moving to the next tier");
+        }
+        Ok(_) => {}
+        Err(err) => {
+            error!(tag = "safety", incident_id = %page.incident_id, error = ?err,
+                "Cannot record whether a page was answered");
+        }
+    }
+}
+
+/// Reminds on-call about acknowledged incidents, and urgent driver cases,
+/// that nobody is working.
+pub async fn remind_stalled(ctx: &Arc<APIContext>) {
+    let config = load_config(ctx).await;
+    let every_s = i64::from(config.stall_reminder_after_s);
+    let admin_url = &ctx.config.safety_admin_url;
+    match ctx.db.stalled_incidents(every_s).await {
+        Ok(stalled) => {
+            for i in &stalled {
+                if !stall_reminder_due(
+                    i.idle_s,
+                    i.reminders,
+                    i.since_last_reminder_s,
+                    every_s,
+                ) {
+                    continue;
+                }
+                let snapshot: IncidentSnapshot =
+                    serde_json::from_value(i.snapshot.clone())
+                        .unwrap_or_default();
+                let who = i.assigned_name.as_deref();
+                let content = PageContent {
+                    sms: stalled_message(&i.id, i.idle_s, who, admin_url),
+                    speech: stalled_speech(&snapshot, i.idle_s, who),
+                };
+                let reminder = Reminder {
+                    timeline: Timeline::RiderIncident,
+                    id: &i.id,
+                    round: i.reopen_count,
+                    idle_s: i.idle_s,
+                    earlier: i.reminders,
+                };
+                remind(ctx, reminder, &content).await;
+            }
+        }
+        Err(err) => {
+            error!(tag = "safety", error = ?err, "Cannot load stalled incidents");
+        }
+    }
+    match safety_cases::stalled(&ctx.db, every_s).await {
+        Ok(stalled) => {
+            for c in &stalled {
+                if !stall_reminder_due(
+                    c.idle_s,
+                    c.reminders,
+                    c.since_last_reminder_s,
+                    every_s,
+                ) {
+                    continue;
+                }
+                let content = PageContent {
+                    sms: cases::case_stalled_message(
+                        &c.id, c.idle_s, admin_url,
+                    ),
+                    speech: cases::case_stalled_speech(&c.reference, c.idle_s),
+                };
+                let reminder = Reminder {
+                    timeline: Timeline::DriverCase,
+                    id: &c.id,
+                    round: c.reopen_count,
+                    idle_s: c.idle_s,
+                    earlier: c.reminders,
+                };
+                remind(ctx, reminder, &content).await;
+            }
+        }
+        Err(err) => {
+            error!(tag = "safety", error = ?err, "Cannot load stalled driver cases");
+        }
+    }
+}
+
+struct Reminder<'a> {
+    timeline: Timeline,
+    id: &'a str,
+    round: i32,
+    idle_s: i64,
+    /// Reminders already sent since an agent last did something.
+    earlier: i64,
+}
+
+async fn remind(
+    ctx: &Arc<APIContext>,
+    reminder: Reminder<'_>,
+    content: &PageContent,
+) {
+    let id = reminder.id;
+    let lock_key = format!("safety:stall:{id}");
+    if let Ok(false) =
+        ctx.redis.acquire_lock(&lock_key, &ulid_string(), PAGE_LOCK_SECS).await
+    {
+        return;
+    }
+    let tiers = stall_reminder_tiers(reminder.earlier);
+    let mut people = Vec::new();
+    for &tier in tiers {
+        match ctx.db.oncall(Some(tier), true).await {
+            Ok(rows) => people.extend(rows),
+            Err(err) => {
+                error!(tag = "safety", incident_id = id, tier, error = ?err,
+                    "Cannot load on-call for a stall reminder");
+            }
+        }
+    }
+    let results = deliver(ctx, &people, content).await;
+    let delivered = results.iter().any(|r| r.delivered);
+    if !delivered {
+        error!(tag = "safety", incident_id = id,
+            reason = %failure_summary(&results),
+            "Failed to remind on-call of a stalled incident; retrying");
+    }
+    let kind = if delivered {
+        "stall_reminder"
+    } else {
+        "stall_reminder_failed"
+    };
+    let data = serde_json::json!({
+        "round": reminder.round,
+        "idle_s": reminder.idle_s,
+        "tiers": tiers,
+        "recipients": results,
+        "reason": (!delivered).then(|| failure_summary(&results)),
+    });
+    if let Err(err) =
+        ctx.db.insert_system_event(reminder.timeline, id, kind, data).await
+    {
+        error!(tag = "safety", incident_id = id, error = ?err,
+            "Failed to record a stall reminder");
+    }
+}
+
+/// What stops Send SOS being offered to drivers.
+pub async fn driver_sos_readiness(
+    ctx: &APIContext,
+    owner: Option<&str>,
+    hours: Option<&cases::StaffedHours>,
+) -> Result<Vec<String>, redis_store::r_types::AppError> {
+    let mut problems = cases::driver_sos_problems(owner, hours);
+    problems.extend(readiness(ctx).await?);
+    Ok(problems)
+}
+
+/// What stops the go-live switch. Empty when it may be turned on.
+pub async fn readiness(
+    ctx: &APIContext,
+) -> Result<Vec<String>, redis_store::r_types::AppError> {
+    let rota: Vec<_> = ctx
+        .db
+        .oncall(None, false)
+        .await?
+        .iter()
+        .map(OncallRow::rota_member)
+        .collect();
+    Ok(go_live_problems(
+        &rota,
+        &ctx.config.safety_admin_url,
+        ctx.config.is_dev(),
+        Utc::now(),
+    ))
+}
+
+/// Pages one tier; whether a page went out.
 async fn page_tier(
     ctx: &Arc<APIContext>,
-    incident: &EscalationCandidate,
+    subject: &Subject<'_>,
     tier: i16,
-    config: &SafetyConfigRow,
-) {
-    let round = incident.reopen_count;
-    let lock_key = format!("safety:page:{}:{round}:{tier}", incident.id);
+    content: &PageContent,
+) -> bool {
+    let round = subject.round;
+    let lock_key = format!("safety:page:{}:{round}:{tier}", subject.id);
     match ctx
         .redis
         .acquire_lock(&lock_key, &ulid_string(), PAGE_LOCK_SECS)
         .await
     {
         Ok(true) => {}
-        Ok(false) => return, // in flight elsewhere, or failed < a minute ago
+        Ok(false) => return false, // in flight elsewhere, or failed < a minute ago
         Err(err) => {
             // Fail open: a double page is acceptable, a missed one is not.
-            warn!(tag = "safety", incident_id = %incident.id, error = ?err,
+            warn!(tag = "safety", incident_id = subject.id, error = ?err,
                 "Page lock unavailable; paging without it");
         }
     }
 
-    let snapshot: IncidentSnapshot =
-        serde_json::from_value(incident.snapshot.clone()).unwrap_or_default();
-    let content = PageContent {
-        sms: page_message(
-            &incident.id,
-            tier,
-            &snapshot,
-            &ctx.config.safety_admin_url,
-        ),
-        speech: page_speech(
-            tier,
-            &snapshot,
-            incident.open_for_s,
-            next_tier_in(tier, incident.open_for_s, config),
-        ),
-    };
-
     let oncall = match ctx.db.oncall(Some(tier), true).await {
         Ok(oncall) => oncall,
         Err(err) => {
-            record_failure(
-                ctx,
-                &incident.id,
-                tier,
-                round,
-                &format!("db: {err}"),
-                &[],
-            )
-            .await;
-            return;
+            record_failure(ctx, subject, tier, &format!("db: {err}"), &[])
+                .await;
+            return false;
         }
     };
     if oncall.is_empty() {
-        record_failure(ctx, &incident.id, tier, round, "no_active_oncall", &[])
-            .await;
-        return;
+        record_failure(ctx, subject, tier, "no_active_oncall", &[]).await;
+        return false;
     }
 
-    let results = deliver(ctx, &oncall, &content).await;
-    if results.iter().any(|r| r.delivered) {
-        info!(tag = "safety", incident_id = %incident.id, tier, round,
-            "Paged on-call");
-        let data = serde_json::json!({
-            "tier": tier,
-            "round": round,
-            "recipients": results,
-        });
-        if let Err(err) = ctx
-            .db
-            .insert_event(&incident.id, "system", None, "paged", data)
-            .await
-        {
-            // The page went out but isn't recorded, so the next sweep
-            // will page this tier again. Noisy, never silent.
-            error!(tag = "safety", incident_id = %incident.id, tier, error = ?err,
-                "Paged but failed to record it; tier will be re-paged");
-        }
-    } else {
-        record_failure(
-            ctx,
-            &incident.id,
-            tier,
-            round,
-            &failure_summary(&results),
-            &results,
-        )
-        .await;
+    let results = deliver(ctx, &oncall, content).await;
+    if !results.iter().any(|r| r.delivered) {
+        let reason = failure_summary(&results);
+        record_failure(ctx, subject, tier, &reason, &results).await;
+        return false;
     }
+    info!(
+        tag = "safety",
+        incident_id = subject.id,
+        tier,
+        round,
+        "Paged on-call"
+    );
+    let data = serde_json::json!({
+        "tier": tier,
+        "round": round,
+        "recipients": results,
+    });
+    if let Err(err) = ctx
+        .db
+        .insert_system_event(subject.timeline, subject.id, "paged", data)
+        .await
+    {
+        // The page went out but isn't recorded, so the next sweep
+        // will page this tier again. Noisy, never silent.
+        error!(tag = "safety", incident_id = subject.id, tier, error = ?err,
+            "Paged but failed to record it; tier will be re-paged");
+    }
+    true
 }
 
 /// Seconds until the tier after `tier` is paged, or `None` after the last.
@@ -252,32 +731,31 @@ fn failure_summary(results: &[RecipientResult]) -> String {
 
 async fn record_failure(
     ctx: &Arc<APIContext>,
-    incident_id: &str,
+    subject: &Subject<'_>,
     tier: i16,
-    round: i32,
     reason: &str,
     recipients: &[RecipientResult],
 ) {
     error!(
         tag = "safety",
-        incident_id,
+        incident_id = subject.id,
         tier,
-        round,
+        round = subject.round,
         reason,
         "CRITICAL: failed to page on-call for a safety incident; retrying"
     );
     let data = serde_json::json!({
         "tier": tier,
-        "round": round,
+        "round": subject.round,
         "reason": reason,
         "recipients": recipients,
     });
     if let Err(err) = ctx
         .db
-        .insert_event(incident_id, "system", None, "page_failed", data)
+        .insert_system_event(subject.timeline, subject.id, "page_failed", data)
         .await
     {
-        error!(tag = "safety", incident_id, error = ?err, "Failed to record page failure");
+        error!(tag = "safety", incident_id = subject.id, error = ?err, "Failed to record page failure");
     }
 }
 
@@ -400,8 +878,8 @@ pub fn call_twiml(parts: &[String]) -> String {
 }
 
 /// Rings `to` from `TWILIO_FROM_NUMBER` and reads `speech`. Returns the call
-/// SID: Twilio accepted the call (it does not mean anyone answered; the
-/// incident stays open, and escalating, until someone acknowledges it).
+/// SID: Twilio accepted the call. Whether anyone answered is read back later
+/// (`check_answers`).
 async fn place_call(
     ctx: &Arc<APIContext>,
     to: &str,
@@ -414,39 +892,33 @@ async fn place_call(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or("not_configured (TWILIO_FROM_NUMBER)")?;
-    let client = ReqwClient::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    let response = client
-        .post(format!(
-            "https://api.twilio.com/2010-04-01/Accounts/{sid}/Calls.json"
-        ))
-        .basic_auth(sid, Some(token))
-        .form(&[
-            ("To", to),
-            ("From", from),
-            ("Twiml", &call_twiml(speech)),
-            ("Timeout", &CALL_RING_SECS.to_string()),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Twilio unreachable: {e}"))?;
-    let status = response.status();
-    let body: serde_json::Value = response.json().await.unwrap_or_default();
-    if status.is_success() {
-        body["sid"].as_str().map(str::to_owned).ok_or_else(|| {
-            "Twilio accepted the call but returned no SID".into()
-        })
-    } else {
-        Err(match body["code"].as_i64() {
-            Some(code) => format!(
-                "Twilio {code}: {}",
-                body["message"].as_str().unwrap_or("call rejected")
-            ),
-            None => format!("Twilio {status}"),
-        })
+    voice(ctx, sid, token).place(from, to, &call_twiml(speech)).await
+}
+
+fn voice<'a>(
+    ctx: &'a APIContext,
+    account_sid: &'a str,
+    auth_token: &'a str,
+) -> TwilioVoice<'a> {
+    TwilioVoice {
+        base: ctx
+            .config
+            .safety_twilio_api_base
+            .as_deref()
+            // Never in production: a page must reach a phone.
+            .filter(|_| ctx.config.allows_simulators())
+            .unwrap_or(DEFAULT_API_BASE),
+        account_sid,
+        auth_token,
     }
+}
+
+async fn call_outcome(
+    ctx: &APIContext,
+    call_id: &str,
+) -> Result<CallOutcome, String> {
+    let (sid, token) = twilio_credentials(ctx)?;
+    voice(ctx, sid, token).outcome(call_id).await
 }
 
 /// Sends one SMS to every given on-call person through the configured
@@ -628,7 +1100,27 @@ pub async fn send_test_page(
         delivered = result.delivered,
         "Test page sent"
     );
+    record_test(ctx, &result).await;
     result
+}
+
+/// Remembers a test page for the go-live check. A call counts once it is
+/// answered; with SMS only, being accepted is all there is to know.
+async fn record_test(ctx: &Arc<APIContext>, result: &RecipientResult) {
+    let call = result.channels.iter().find(|c| c.channel == PageChannel::Call);
+    let sms = result.channels.iter().find(|c| c.channel == PageChannel::Sms);
+    let (call_id, ok, text) = match (call, sms) {
+        (Some(c), _) if c.ok => (c.id.as_deref(), false, "calling"),
+        (Some(c), _) => (None, false, c.detail.as_str()),
+        (None, Some(s)) => (None, s.ok, s.detail.as_str()),
+        (None, None) => (None, false, "no_page_channels"),
+    };
+    if let Err(err) =
+        ctx.db.record_test_sent(result.oncall_id, call_id, ok, text).await
+    {
+        error!(tag = "safety", oncall_id = result.oncall_id, error = ?err,
+            "Cannot record a test page");
+    }
 }
 
 fn default_config() -> SafetyConfigRow {
@@ -639,8 +1131,26 @@ fn default_config() -> SafetyConfigRow {
         support_line: None,
         escalate_tier2_after_s: 90,
         escalate_tier3_after_s: 180,
-        updated_at: chrono::Utc::now().fixed_offset(),
+        repage_every_s: 300,
+        stall_reminder_after_s: 600,
+        updated_at: Utc::now().fixed_offset(),
         updated_by: None,
+        driver_sos_enabled: false,
+        driver_reports_enabled: false,
+        response_owner: None,
+        staffed_hours: None,
+        page_out_of_hours: true,
+        delayed_sos_page_max_s: 7200,
+        high_ack_after_s: 3600,
+        standard_ack_after_s: 86_400,
+        emergency_numbers: serde_json::json!([
+            { "label": "Police", "number": "999" },
+            { "label": "Police", "number": "112" },
+        ]),
+        numbers_verified_at: None,
+        numbers_verified_by: None,
+        location_retention_days: 90,
+        case_retention_days: 730,
     }
 }
 
@@ -691,6 +1201,21 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The outcome check reads what `page_tier` wrote: the two must agree.
+    #[test]
+    fn calls_are_read_back_off_a_page_event() {
+        let mut r = result(vec![
+            (PageChannel::Call, true, "call placed"),
+            (PageChannel::Sms, true, "sent"),
+        ]);
+        r.channels[0].id = Some("CA1".into());
+        r.channels[1].id = Some("SM1".into());
+        let failed = result(vec![(PageChannel::Call, false, "Twilio 13227")]);
+        let data = serde_json::json!({ "recipients": [r, failed] });
+        assert_eq!(page_calls(&data), [("A".to_string(), "CA1".to_string())]);
+        assert!(page_calls(&serde_json::json!({})).is_empty());
     }
 
     #[test]

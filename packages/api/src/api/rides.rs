@@ -81,7 +81,7 @@ use crate::{
         promotions::PromotionChannel, ride_request::RideRequestStatus,
     },
     simd_json::parse_from_string,
-    tracking::route_change::Polyline,
+    tracking::route_deviation,
     types::*,
 };
 
@@ -3590,6 +3590,27 @@ async fn process_ride_coordinates(params: RideParams) -> Result<(), AppError> {
     let driver_last_recorded_location =
         driver_location_info.as_ref().map(|info| info.position_info.clone());
 
+    // Every fix of a trip in progress, before the map filter drops the ones
+    // standing still: a driver stopped off the route is what matters most.
+    let deviation_fixes: Vec<route_deviation::Fix> =
+        if let Some(RideRequestStatus::Inprogress) = ride_status.as_ref() {
+            let fixes = if driver_new_locations.is_empty() {
+                std::slice::from_ref(&current_driver_location)
+            } else {
+                driver_new_locations.as_slice()
+            };
+            fixes
+                .iter()
+                .map(|l| route_deviation::Fix {
+                    at: l.timestamp.0,
+                    pos: (l.lat_lng.lon.0, l.lat_lng.lat.0),
+                    accuracy_m: l.accuracy.map(|a| a.0),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
     let location =
         if let Some(RideRequestStatus::Inprogress) = ride_status.as_ref() {
             filter_locations_based_on_accuracy(
@@ -3939,44 +3960,22 @@ async fn process_ride_coordinates(params: RideParams) -> Result<(), AppError> {
         }
     }
 
-    if let Some(polyline) = ride_polyline {
-        let polyline = polyline
-            .iter()
-            .map(|(lon, lat)| GeoPoint {
-                lat: Latitude(*lat),
-                lon: Longitude(*lon),
-            })
-            .collect::<Vec<GeoPoint>>();
-
-        let po_lyn = Polyline::new(polyline);
-        let closest_point =
-            po_lyn.find_closest_point(current_driver_location.lat_lng);
-        let dx = Haversine::distance(
-            Point::new(
-                current_driver_location.lat_lng.lat.0,
-                current_driver_location.lat_lng.lon.0,
-            ),
-            Point::new(closest_point.lat.0, closest_point.lon.0),
+    // Off the planned route: measured against the trip line, which follows
+    // an added stop. Never fails the location update.
+    if let (Some(ride_id), Some(line)) = (ride_id.as_ref(), ride_polyline)
+        && !deviation_fixes.is_empty()
+    {
+        let observe = route_deviation::observe_trip(
+            ctx.clone(),
+            ride_id.0.clone(),
+            driver_id.0.clone(),
+            line,
+            deviation_fixes,
         );
-        if dx > 100.0 {
-            error_span!(
-                "Route Change Detected!",
-                driver_id = %driver_id.0,
-                ride_id = ?ride_id,
-                vehicle_category = ?vehicle_category,
-            )
-            .in_scope(|| {
-                tracing::warn!(
-                    "Route change detected! for Driver ID: {}, Ride ID: {:?}, Vehicle Category: {:?}, at Distance of: {:?}m, Location: {:?}, Closest  Point: {:?}",
-                    driver_id.0,
-                    ride_id,
-                    vehicle_category,
-                    dx,
-                    current_driver_location.lat_lng,
-                    closest_point
-                );
-            });
-        }
+        job_tasks.push(Box::pin(async move {
+            observe.await;
+            Ok::<(), AppError>(())
+        }));
     }
 
     join_all(job_tasks).await.into_iter().try_for_each(Result::from).map_err(
