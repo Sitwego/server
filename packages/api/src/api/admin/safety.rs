@@ -44,6 +44,7 @@ pub fn routes() -> Router {
             post(resolve_incident),
         )
         .route("/admin/safety/config", get(get_config).put(put_config))
+        .route("/admin/safety/readiness", get(get_readiness))
         .route("/admin/safety/oncall", get(list_oncall).post(create_oncall))
         .route("/admin/safety/oncall/{id}", patch(update_oncall))
         .route("/admin/safety/test-page", post(test_page))
@@ -103,7 +104,10 @@ struct IncidentDetail {
 }
 
 /// The decrypted phone number for a profile, if it has one.
-async fn phone_of(ctx: &APIContext, profile_id: &str) -> (Option<String>, i32) {
+pub(super) async fn phone_of(
+    ctx: &APIContext,
+    profile_id: &str,
+) -> (Option<String>, i32) {
     let Ok(Some(row)) = ctx.db.profile_contact(profile_id).await else {
         return (None, 0);
     };
@@ -220,29 +224,43 @@ async fn ack_incident(
     tracing::warn!(tag = "safety", incident_id = %id, actor = %actor, from = %from,
         "Safety incident acknowledged");
 
-    // Tell the rider someone has it, the first time it is picked up.
-    if from == IncidentStatus::Open {
-        let who = row.assigned_name.clone();
-        crate::notif::spawn_notify(
-            ctx.db.clone(),
-            ctx.notif.clone(),
-            row.rider_id.clone(),
-            move |b| {
-                let title = match who {
-                    Some(name) => {
-                        format!("{name} from Sitwego Safety is on it")
-                    }
-                    None => "Sitwego Safety is on it".to_string(),
-                };
-                b.title(title)
-                .message("We're calling you now. If you are in immediate danger, call 999.")
+    tell_rider_if_picked_up(&ctx, from, &row).await;
+    Ok(Json(row))
+}
+
+/// Tells the rider someone has it, the first time it is picked up: by an
+/// acknowledgement, or by an agent acting on it straight away.
+async fn tell_rider_if_picked_up(
+    ctx: &Arc<APIContext>,
+    from: IncidentStatus,
+    row: &IncidentRow,
+) {
+    if from != IncidentStatus::Open {
+        return;
+    }
+    let number = crate::api::safety::emergency_number(ctx).await;
+    let who = row.assigned_name.clone();
+    let ride_id = row.ride_id.clone();
+    crate::notif::spawn_notify(
+        ctx.db.clone(),
+        ctx.notif.clone(),
+        row.rider_id.clone(),
+        move |b| {
+            let title = match who {
+                Some(name) => format!("{name} from Sitwego Safety is on it"),
+                None => "Sitwego Safety is on it".to_string(),
+            };
+            b.title(title)
+                .message(format!(
+                    "We're calling you. If you are in immediate danger, call {number}."
+                ))
+                // Opens the ride, where the safety sheet shows the status.
+                .data(serde_json::json!({ "type": "safety", "ride_id": ride_id }))
                 .android_channel("safety")
                 .high_priority()
                 .content_available()
-            },
-        );
-    }
-    Ok(Json(row))
+        },
+    );
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,10 +291,11 @@ async fn action_incident(
     Json(body): Json<ActionBody>,
 ) -> Result<Json<IncidentRow>, AppError> {
     let actor = actor(&headers)?;
-    let row = ctx
+    let (from, row) = ctx
         .db
         .action_incident(&id, &actor, body.kind, body.reference.as_deref())
         .await?;
+    tell_rider_if_picked_up(&ctx, from, &row).await;
     tracing::info!(tag = "safety", incident_id = %id, actor = %actor,
         action = body.kind.as_str(), "Safety incident action logged");
     Ok(Json(row))
@@ -323,11 +342,43 @@ async fn put_config(
     Json(update): Json<ConfigUpdate>,
 ) -> Result<Json<SafetyConfigRow>, AppError> {
     let actor = actor(&headers)?;
+    // Going live promises riders that a person has been alerted. Turning it
+    // off, or changing anything else, is never blocked.
+    if update.enabled == Some(true) && !ctx.db.safety_config().await?.enabled {
+        let problems = paging::readiness(&ctx).await?;
+        if !problems.is_empty() {
+            return Err(AppError::Conflict(format!(
+                "Not ready to go live. {}",
+                problems.join(" ")
+            )));
+        }
+    }
     let row = ctx.db.update_safety_config(update, &actor).await?;
     tracing::warn!(tag = "safety", actor = %actor, enabled = row.enabled,
         tier2_s = row.escalate_tier2_after_s, tier3_s = row.escalate_tier3_after_s,
         "Safety config changed");
     Ok(Json(row))
+}
+
+#[derive(Debug, Serialize)]
+struct Readiness {
+    enabled: bool,
+    ready: bool,
+    /// What to fix, in words for the settings page.
+    problems: Vec<String>,
+}
+
+/// Whether riders can be promised a response. Also answers for a switch that
+/// is already on: a rota can empty out after going live.
+async fn get_readiness(
+    Extension(ctx): Extension<Arc<APIContext>>,
+) -> Result<Json<Readiness>, AppError> {
+    let problems = paging::readiness(&ctx).await?;
+    Ok(Json(Readiness {
+        enabled: ctx.db.safety_config().await?.enabled,
+        ready: problems.is_empty(),
+        problems,
+    }))
 }
 
 async fn list_oncall(

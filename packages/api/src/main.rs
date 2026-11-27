@@ -1,5 +1,5 @@
 use api::api::driver::payment;
-use api::api::{auth_handlers, docs, handlers};
+use api::api::{auth_handlers, docs, handlers, share_handlers};
 use api::auth_middleware::auth_middleware;
 use api::cache::drainner::RideLocationInfoDrainner;
 use api::cache::process_on_going_ride_coordinates::{
@@ -66,8 +66,13 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let tracing_layer = tower_http::trace::TraceLayer::new_for_http()
         .make_span_with(|req: &axum::extract::Request| {
-            let url = req.uri().to_string();
-            info_span!("http_reuest", method = ?req.method(), url)
+            // The route template, never the path itself: paths and query
+            // strings carry ids, coordinates and secret tokens.
+            let route = req
+                .extensions()
+                .get::<axum::extract::MatchedPath>()
+                .map_or("unmatched", |m| m.as_str());
+            info_span!("http_reuest", method = ?req.method(), route)
         });
     let config = envy::from_env::<config::config::Config>()
         .expect("Error loading config");
@@ -142,6 +147,7 @@ async fn main() -> Result<()> {
         )
         .with_state(api_ctx.clone());
     public_router = public_router.merge(auth_handlers(api_ctx.clone()));
+    public_router = public_router.merge(share_handlers(api_ctx.clone()));
 
     // Ride chat. Started before serving so the hub reader is anchored before
     // the first socket can join.
@@ -300,6 +306,14 @@ pub(crate) async fn update_subscriptions(
     // Pages and escalates open safety incidents. No-op unless safety
     // incidents are enabled.
     api::jobs::safety_escalator::schedule(&scheduler, ctx.clone()).await?;
+    // Deletes safety positions and cases past their retention.
+    api::jobs::safety_retention::schedule(&scheduler, ctx.clone()).await?;
+
+    // Closes route deviations on trips that are over. Always on, so turning
+    // detection off leaves nothing open.
+    api::jobs::route_deviation_sweep::schedule(&scheduler, ctx.clone()).await?;
+    // Revokes share links on ended trips and deletes old ones. Always on.
+    api::jobs::trip_share_sweep::schedule(&scheduler, ctx.clone()).await?;
 
     // Ends sessions whose pings have stopped and repairs missed transitions.
     // Always on: without it a driver whose phone died would accrue

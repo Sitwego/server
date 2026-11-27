@@ -50,6 +50,17 @@ fn ensure_enabled(ctx: &APIContext) -> Result<(), AppError> {
     }
 }
 
+/// The configured emergency number, or 999 when it cannot be read.
+pub async fn emergency_number(ctx: &APIContext) -> String {
+    match ctx.db.safety_config().await {
+        Ok(config) => config.emergency_number,
+        Err(err) => {
+            warn!(tag = "safety", error = ?err, "No safety config; using 999");
+            "999".to_string()
+        }
+    }
+}
+
 /// `POST /api/safety/incidents` — the sheet was opened, or the alert pressed.
 ///
 /// Idempotent per ride: it always returns the ride's single incident. Not
@@ -68,10 +79,10 @@ pub async fn create_incident(
         .filter(|ride| ride.customer_id == rider_id)
         .ok_or_else(|| AppError::NotFound("Ride not found".into()))?;
     if !ride.accepts_alerts(ALERT_GRACE_AFTER_END_S) {
-        return Err(AppError::Conflict(
-            "This ride is no longer active. Call 999 if you are in danger."
-                .into(),
-        ));
+        let number = emergency_number(&ctx).await;
+        return Err(AppError::Conflict(format!(
+            "This ride is no longer active. Call {number} if you are in danger."
+        )));
     }
 
     // Keep the booked route with the incident: the dispatcher's copy expires.

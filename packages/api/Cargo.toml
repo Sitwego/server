@@ -65,7 +65,6 @@ shared_macro = { workspace = true }
 sms_api = { workspace = true }
 rust_decimal.workspace = true
 num-traits.workspace = true
-kdtree = "0.7"
 axum_typed_multipart = "0.16.3"
 tempfile = "3.12.0"
 lazy_static = "1.5.0"
@@ -77,6 +76,7 @@ chrono-tz = "0.10.4"
 futures-core = "0.3.31"
 async-stream = "0.3.6"
 futures-util = "0.3.31"
+kiddo = { version = "5.3.3", default-features = false }
 
 [dev-dependencies]
 tracing-test = "0.2.5"

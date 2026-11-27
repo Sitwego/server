@@ -130,6 +130,25 @@ pub async fn load(db: &Database, ride_id: &str) -> Result<Option<Row>, DbErr> {
     }))
 }
 
+/// Whether the driver has said they are at the pickup. Read only.
+pub async fn driver_arrived(
+    db: &Database,
+    ride_id: &str,
+) -> Result<bool, DbErr> {
+    let row = db
+        .conn()
+        .query_one(stmt(
+            "SELECT driver_arrived_at IS NOT NULL AS arrived \
+             FROM ride_display_state WHERE ride_id = $1",
+            vec![ride_id.into()],
+        ))
+        .await?;
+    match row {
+        Some(row) => row.try_get("", "arrived"),
+        None => Ok(false),
+    }
+}
+
 /// Remembers who the ride's driver is and how to show them, so routine
 /// snapshots need no profile lookup.
 pub async fn set_assignment(

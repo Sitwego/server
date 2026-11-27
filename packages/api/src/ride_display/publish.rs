@@ -496,6 +496,44 @@ pub async fn read_for_rider(
     publish(ctx, &ride.id, Cause::Read, None).await
 }
 
+/// What Share my trip shows for a ride: its stage and the display's figures.
+/// Read only: no revision is taken and nothing is pushed.
+pub async fn share_facts(
+    ctx: &APIContext,
+    ride_id: &str,
+) -> Result<Option<(super::Stage, crate::safety::share::DisplayFacts)>, AppError>
+{
+    let Some(ride) =
+        ctx.db.get_ride_request_by_id(&RideId(ride_id.to_owned())).await?
+    else {
+        return Ok(None);
+    };
+    let arrived = store::driver_arrived(&ctx.db, ride_id)
+        .await
+        .map_err(|err| AppError::DatabaseError(err.to_string()))?;
+    let facts =
+        facts_of(&ride, ride.request_status, &ride.customer_id, arrived);
+    let tracking = tracking_from_cache(ctx, ride_id, &ride.driver_id).await;
+    let snapshot = build(
+        0,
+        String::new(),
+        Utc::now(),
+        &facts,
+        &tracking,
+        None,
+        &tunables(),
+    );
+    Ok(Some((
+        snapshot.stage,
+        crate::safety::share::DisplayFacts {
+            progress: snapshot.progress.map(|p| p.fraction),
+            estimated_arrival_at: snapshot.estimated_arrival_at,
+            eta_fresh_until: snapshot.eta_fresh_until,
+            location_observed_at: snapshot.location_observed_at,
+        },
+    )))
+}
+
 /// One ride the reaper flagged. A live ride gets a fresh snapshot; an ended
 /// one whose terminal snapshot never reached the gateway has it sent again
 /// under the revision it already holds.

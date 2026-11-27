@@ -12,7 +12,9 @@ pub mod online_time;
 pub mod promotions;
 pub mod ride_funnel;
 pub mod rides;
+pub mod route_deviations;
 pub mod safety;
+pub mod safety_cases;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -148,6 +150,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(promotions::routes())
         // --- safety incidents: queue, incident page, rota, settings ---
         .merge(safety::routes())
+        .merge(safety_cases::routes())
+        .merge(route_deviations::routes())
         // --- driver online time ---
         .merge(online_time::routes())
         // --- staff ride actions (cancel) ---

@@ -5,16 +5,21 @@
 //! The shape, in one paragraph: there is **one incident per ride**. Opening
 //! the in-ride safety sheet creates it in `watching` (a signal, nobody is
 //! paged). Pressing "Alert Sitwego Safety" moves it to `open`, which pages the
-//! tier-1 on-call by SMS at once; the escalator pages tier 2 and then tier 3
-//! while it stays unacknowledged. A new alert after the incident was closed
+//! tier-1 on-call at once; the escalator pages tier 2 and then tier 3 while
+//! it stays unacknowledged, and then keeps paging until somebody does. "I'm
+//! safe" does not stop that: only a person acknowledging the incident does. A new alert after the incident was closed
 //! re-opens the same row and pages every tier again. Nothing is ever deleted:
 //! every trigger, page and admin action is an event on the incident.
 //!
 //! This module holds the rules as pure functions so they can be tested
 //! without a database; `queries::safety` applies them under a row lock.
 
+pub mod cases;
 pub mod paging;
 pub mod routes;
+pub mod schedule;
+pub mod share;
+pub mod voice;
 
 use std::fmt;
 use std::str::FromStr;
@@ -244,23 +249,6 @@ pub fn on_rider_safe(from: IncidentStatus) -> Option<IncidentStatus> {
     }
 }
 
-/// On-call tiers that should have been paged by now for an incident that has
-/// been `open` (unacknowledged) for `open_for_s` seconds.
-pub fn due_tiers(
-    open_for_s: i64,
-    tier2_after_s: i64,
-    tier3_after_s: i64,
-) -> Vec<i16> {
-    let mut tiers = vec![1];
-    if open_for_s >= tier2_after_s {
-        tiers.push(2);
-    }
-    if open_for_s >= tier3_after_s {
-        tiers.push(3);
-    }
-    tiers
-}
-
 /// Who and what, frozen when the incident is created. Phone numbers are not
 /// here on purpose: they stay encrypted on `profile` and are decrypted per
 /// admin read.
@@ -304,6 +292,7 @@ pub fn page_message(
     incident_id: &str,
     tier: i16,
     snapshot: &IncidentSnapshot,
+    rider_says_safe: bool,
     admin_url: &str,
 ) -> String {
     let prefix = match tier {
@@ -335,9 +324,14 @@ pub fn page_message(
         _ => String::new(),
     };
     format!(
-        "{prefix} {}: {} in {car}.{route} Open {}/safety/{incident_id}",
+        "{prefix} {}: {} in {car}.{route}{} Open {}/safety/{incident_id}",
         short_id(incident_id),
         snapshot.rider_name,
+        if rider_says_safe {
+            " Rider pressed I'm safe: NOT CONFIRMED."
+        } else {
+            ""
+        },
         admin_url.trim_end_matches('/'),
     )
 }
@@ -404,7 +398,7 @@ pub fn spell(text: &str) -> String {
 }
 
 /// "just now", "1 minute", "3 minutes": how long, said aloud.
-fn spoken_age(seconds: i64) -> String {
+pub(crate) fn spoken_age(seconds: i64) -> String {
     match seconds.max(0) / 60 {
         0 => "under a minute".to_string(),
         1 => "1 minute".to_string(),
@@ -450,6 +444,7 @@ fn vehicle_words(snapshot: &IncidentSnapshot) -> String {
 pub fn page_speech(
     tier: i16,
     snapshot: &IncidentSnapshot,
+    rider_says_safe: bool,
     open_for_s: i64,
     next_tier_in_s: Option<i64>,
 ) -> Vec<String> {
@@ -487,6 +482,12 @@ pub fn page_speech(
             format!("Alert raised {waited} ago.")
         });
     }
+    if rider_says_safe {
+        details.push(
+            "The rider pressed I'm safe, but no one has confirmed it."
+                .to_string(),
+        );
+    }
 
     let next = match (tier, next_tier_in_s) {
         (1, Some(s)) => format!(
@@ -505,7 +506,47 @@ pub fn page_speech(
     vec![opening, details.join(" "), action]
 }
 
-/// Tier 1 is told to stand down. Names the car, which is how the agent knows
+/// Brings an acknowledged incident that has gone quiet back to on-call.
+pub fn stalled_message(
+    incident_id: &str,
+    idle_s: i64,
+    assigned_name: Option<&str>,
+    admin_url: &str,
+) -> String {
+    format!(
+        "SITWEGO SOS {} STALLED: nothing recorded for {}, with {}. Update or take over: {}/safety/{incident_id}",
+        short_id(incident_id),
+        spoken_age(idle_s),
+        assigned_name.unwrap_or("an agent"),
+        admin_url.trim_end_matches('/'),
+    )
+}
+
+pub fn stalled_speech(
+    snapshot: &IncidentSnapshot,
+    idle_s: i64,
+    assigned_name: Option<&str>,
+) -> Vec<String> {
+    let car = snapshot
+        .plate
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| format!(" Car: {}.", spell(p)))
+        .unwrap_or_default();
+    vec![
+        "Sitwego safety reminder. An incident has gone quiet.".to_string(),
+        format!(
+            "Rider: {}.{car} It is with {}, and nothing has been recorded for {}.",
+            snapshot.rider_name,
+            assigned_name.unwrap_or("an agent"),
+            spoken_age(idle_s),
+        ),
+        "Open the Sitwego safety dashboard and update it, or take it over."
+            .to_string(),
+    ]
+}
+
+/// Tier 1 is told the rider pressed "I'm safe". Names the car, which is how the agent knows
 /// the incident; the incident number is unreadable on a call.
 pub fn rider_safe_speech(snapshot: &IncidentSnapshot) -> Vec<String> {
     let car = snapshot
@@ -642,14 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn tiers_escalate_with_age() {
-        assert_eq!(due_tiers(0, 90, 180), vec![1]);
-        assert_eq!(due_tiers(89, 90, 180), vec![1]);
-        assert_eq!(due_tiers(90, 90, 180), vec![1, 2]);
-        assert_eq!(due_tiers(180, 90, 180), vec![1, 2, 3]);
-    }
-
-    #[test]
     fn short_id_is_the_upper_tail() {
         assert_eq!(short_id("01j9zq3x7k2m4n6p8r0t1v3x5z"), "1V3X5Z");
         assert_eq!(short_id("abc"), "ABC");
@@ -683,6 +716,7 @@ mod tests {
             "01j9zq3x7k2m4n6p8r0t1v3x5z",
             1,
             &snapshot(),
+            false,
             "https://admin.sitwego.com/",
         );
         assert_eq!(
@@ -694,8 +728,13 @@ mod tests {
 
     #[test]
     fn escalated_pages_say_so() {
-        let msg =
-            page_message("01j9zq3x7k2m4n6p8r0t1v3x5z", 2, &snapshot(), "x");
+        let msg = page_message(
+            "01j9zq3x7k2m4n6p8r0t1v3x5z",
+            2,
+            &snapshot(),
+            false,
+            "x",
+        );
         assert!(msg.starts_with("SITWEGO SOS ESCALATED (no ack) 1V3X5Z"));
     }
 
@@ -706,7 +745,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            page_message("01j9zq3x7k2m4n6p8r0t1v3x5z", 1, &s, "x"),
+            page_message("01j9zq3x7k2m4n6p8r0t1v3x5z", 1, &s, false, "x"),
             "SITWEGO SOS 1V3X5Z: Ali in unknown car. Open x/safety/01j9zq3x7k2m4n6p8r0t1v3x5z"
         );
     }
@@ -737,7 +776,7 @@ mod tests {
 
     #[test]
     fn tier1_speech_leads_with_urgency_and_says_when_the_backup_is_called() {
-        let parts = page_speech(1, &snapshot(), 70, Some(20));
+        let parts = page_speech(1, &snapshot(), false, 70, Some(20));
         assert_eq!(
             parts,
             vec![
@@ -749,19 +788,19 @@ mod tests {
             ]
         );
         assert!(
-            page_speech(1, &snapshot(), 5, Some(85))[1]
+            page_speech(1, &snapshot(), false, 5, Some(85))[1]
                 .ends_with("Alert raised just now.")
         );
     }
 
     #[test]
     fn escalated_speech_says_who_failed_to_respond_and_what_is_next() {
-        let t2 = page_speech(2, &snapshot(), 125, Some(55));
+        let t2 = page_speech(2, &snapshot(), false, 125, Some(55));
         assert!(t2[0].contains("No one has acknowledged it for 2 minutes. You are now the responder."));
         assert!(!t2[1].contains("Alert raised"));
         assert!(t2[2].ends_with("the manager will be called in 55 seconds."));
 
-        let t3 = page_speech(3, &snapshot(), 190, None);
+        let t3 = page_speech(3, &snapshot(), false, 190, None);
         assert!(t3[0].contains("escalated to you as manager"));
         assert_eq!(
             t3[2],
@@ -776,13 +815,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            page_speech(1, &s, 0, None)[1],
+            page_speech(1, &s, false, 0, None)[1],
             "Rider: Ali. Alert raised just now."
         );
         assert_eq!(
             rider_safe_speech(&s)[1],
             "The rider Ali has marked themselves safe."
         );
+    }
+
+    /// They may have been made to press it, so a page must not read as a
+    /// stand-down.
+    #[test]
+    fn an_unconfirmed_safe_is_still_an_emergency() {
+        let msg = page_message(
+            "01j9zq3x7k2m4n6p8r0t1v3x5z",
+            2,
+            &snapshot(),
+            true,
+            "x",
+        );
+        assert!(msg.starts_with("SITWEGO SOS ESCALATED"));
+        assert!(msg.contains("NOT CONFIRMED"));
+        let speech = page_speech(2, &snapshot(), true, 125, None);
+        assert!(speech[0].starts_with("Urgent."));
+        assert!(speech[1].contains("no one has confirmed it"));
+    }
+
+    #[test]
+    fn stall_reminders_say_who_has_it_and_for_how_long() {
+        let id = "01j9zq3x7k2m4n6p8r0t1v3x5z";
+        assert_eq!(
+            stalled_message(id, 620, Some("Amina"), "https://a/"),
+            "SITWEGO SOS 1V3X5Z STALLED: nothing recorded for 10 minutes, with Amina. \
+             Update or take over: https://a/safety/01j9zq3x7k2m4n6p8r0t1v3x5z"
+        );
+        let speech = stalled_speech(&snapshot(), 620, None);
+        assert!(speech[1].contains("It is with an agent"));
     }
 
     #[test]

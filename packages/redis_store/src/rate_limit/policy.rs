@@ -67,6 +67,21 @@ impl Policy {
         }
     }
 
+    /// The public Share my trip viewer: one page polls every 15 s, and a
+    /// family behind one NAT may have several open. Keyed by IP because the
+    /// viewer is not signed in; fail-open, since an unguessable token is the
+    /// real defence and a Redis blip must not blank a family's screen.
+    pub fn share_view() -> Self {
+        Self {
+            algo: Algo::TokenBucket,
+            scope: KeyScope::Ip,
+            capacity: 30,
+            window: Duration::from_secs(60),
+            fail_mode: FailMode::Open,
+            cost: 1,
+        }
+    }
+
     /// Default for authenticated user APIs — generous bucket that refills
     /// smoothly. Fail-open because losing rate limiting beats losing the API.
     pub fn user_default() -> Self {

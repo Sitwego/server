@@ -136,6 +136,14 @@ pub struct Config {
     /// every channel and the page counts if any got through.
     #[serde(default = "default_safety_page_channels")]
     pub safety_page_channels: String,
+    /// Deletes safety positions and cases past their retention. Off until the
+    /// periods in `safety_config` have been signed off: it cannot be undone.
+    #[serde(default)]
+    pub safety_retention_enabled: bool,
+    /// Where page calls are sent, instead of Twilio. For drills and QA
+    /// against a simulator, so a test never rings a real phone.
+    #[serde(default)]
+    pub safety_twilio_api_base: Option<String>,
     /// Which SMS provider pages on-call: `twilio` (default, reusing the
     /// account that already sends OTPs) or `africastalking`.
     #[serde(default)]
@@ -278,6 +286,46 @@ pub struct Config {
     /// ...and that push was at least this many seconds ago.
     #[serde(default = "default_live_update_urgent_min_interval_secs")]
     pub live_update_urgent_min_interval_secs: i64,
+    /// Share my trip (`safety::share`): drivers may send a link to their live
+    /// trip. Off by default; off, the routes answer 404 and links stop working.
+    #[serde(default)]
+    pub trip_share_enabled: bool,
+    /// A link lasts at most this long, whatever the trip does.
+    #[serde(default = "default_trip_share_max_secs")]
+    pub trip_share_max_secs: i64,
+    /// Live links per trip.
+    #[serde(default = "default_trip_share_max_active")]
+    pub trip_share_max_active: i64,
+    /// Where the share page is served, e.g. `https://backend-api.sitwego.com`.
+    /// Unset: `ORIGIN`.
+    #[serde(default)]
+    pub trip_share_base_url: Option<String>,
+    /// Records drivers well off the planned route during a trip and tells the
+    /// rider (`tracking::route_deviation`). Off by default: turn it on once
+    /// the dashboard shows deviations.
+    #[serde(default)]
+    pub route_deviation_enabled: bool,
+    /// Further than this many metres from the trip line is off the route.
+    #[serde(default = "default_route_deviation_off_m")]
+    pub route_deviation_off_m: f64,
+    /// Within this many metres is back on it.
+    #[serde(default = "default_route_deviation_back_m")]
+    pub route_deviation_back_m: f64,
+    /// Off the route this long, over at least `..._confirm_fixes` fixes,
+    /// before it counts.
+    #[serde(default = "default_route_deviation_confirm_secs")]
+    pub route_deviation_confirm_secs: i64,
+    #[serde(default = "default_route_deviation_confirm_fixes")]
+    pub route_deviation_confirm_fixes: u32,
+    /// Back on the route this long ends a deviation.
+    #[serde(default = "default_route_deviation_clear_secs")]
+    pub route_deviation_clear_secs: i64,
+    /// Fixes less accurate than this many metres are ignored.
+    #[serde(default = "default_route_deviation_max_accuracy_m")]
+    pub route_deviation_max_accuracy_m: f64,
+    /// Rider pushes per trip, across all its deviations.
+    #[serde(default = "default_route_deviation_max_rider_notices")]
+    pub route_deviation_max_rider_notices: i64,
     /// How often a lifecycle snapshot is retried before it is given up on.
     #[serde(default = "default_live_update_max_dispatch_attempts")]
     pub live_update_max_dispatch_attempts: i32,
@@ -316,6 +364,42 @@ fn default_live_update_eta_delta_secs() -> i64 {
 
 fn default_live_update_min_interval_secs() -> i64 {
     20
+}
+
+fn default_trip_share_max_secs() -> i64 {
+    4 * 60 * 60
+}
+
+fn default_trip_share_max_active() -> i64 {
+    5
+}
+
+fn default_route_deviation_off_m() -> f64 {
+    200.0
+}
+
+fn default_route_deviation_back_m() -> f64 {
+    100.0
+}
+
+fn default_route_deviation_confirm_secs() -> i64 {
+    60
+}
+
+fn default_route_deviation_confirm_fixes() -> u32 {
+    3
+}
+
+fn default_route_deviation_clear_secs() -> i64 {
+    30
+}
+
+fn default_route_deviation_max_accuracy_m() -> f64 {
+    50.0
+}
+
+fn default_route_deviation_max_rider_notices() -> i64 {
+    2
 }
 
 fn default_live_update_heartbeat_secs() -> i64 {
@@ -418,6 +502,12 @@ fn default_max_surcharge_kes() -> i32 {
 impl Config {
     pub fn is_dev(&self) -> bool {
         matches!(self.app_env.as_str(), "dev" | "development" | "local")
+    }
+
+    /// Whether outbound calls may be pointed at a stand-in. Named
+    /// environments only, so an unset or mistyped one counts as real.
+    pub fn allows_simulators(&self) -> bool {
+        self.is_dev() || self.app_env == "test"
     }
 
     /// Whether outbound email is configured (a Resend key is present).
