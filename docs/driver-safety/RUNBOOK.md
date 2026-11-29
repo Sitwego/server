@@ -117,7 +117,7 @@ UPDATE safety_cases SET is_drill = TRUE WHERE reference IN ('SW-…', 'SW-…');
 | Symptom | Look at | Usually |
 |---|---|---|
 | Pages not ringing | `page_failed` events on the case timeline (with the reason), Twilio error codes in the log | the caller ID or geographic permissions on the Twilio account, or credentials. Use a test page to retry |
-| Readiness says "points at this machine" | `SAFETY_ADMIN_URL` | still set to localhost |
+| Readiness says "points at this machine" | `SAFETY_ADMIN_URL` | still set to localhost while `SAFETY_PAGE_CHANNELS` includes `sms` (only SMS pages carry the link; voice-only paging does not check it) |
 | Ordinary reports failing with 500 | KMS errors in the log | KMS is down or its key was changed. The apps retry on their own |
 | The desk cannot reveal phones | the admin's roles | the Supabase permission migration was not applied, or the person lacks `safety.reveal` |
 | Driver app says SOS is not available | `GET /api/driver/safety/config` | a switch is off, or `SAFETY_INCIDENTS_ENABLED` is false |

@@ -625,9 +625,12 @@ pub async fn readiness(
         .iter()
         .map(OncallRow::rota_member)
         .collect();
+    let sms_paging = page_channels(&ctx.config.safety_page_channels)
+        .contains(&PageChannel::Sms);
     Ok(go_live_problems(
         &rota,
         &ctx.config.safety_admin_url,
+        sms_paging,
         ctx.config.is_dev(),
         Utc::now(),
     ))

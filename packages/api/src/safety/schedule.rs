@@ -100,9 +100,14 @@ pub struct RotaMember {
 
 /// What stops riders being told that a person has been alerted. Empty means
 /// ready.
+///
+/// `sms_paging` says whether pages go out as SMS, the only channel that
+/// carries the dashboard link: a voice page reads the alert out without it.
+/// A link to this machine only matters when someone is sent it.
 pub fn go_live_problems(
     rota: &[RotaMember],
     admin_url: &str,
+    sms_paging: bool,
     is_dev: bool,
     now: DateTime<Utc>,
 ) -> Vec<String> {
@@ -129,10 +134,10 @@ pub fn go_live_problems(
     }
     let local =
         ["localhost", "127.0.0.1"].iter().any(|h| admin_url.contains(h));
-    if local && !is_dev {
+    if local && sms_paging && !is_dev {
         problems.push(
-            "SAFETY_ADMIN_URL points at this machine, so the link in a page \
-             would not open."
+            "SAFETY_ADMIN_URL points at this machine, so the link in an SMS \
+             page would not open."
                 .to_string(),
         );
     }
@@ -236,32 +241,67 @@ mod tests {
     fn going_live_needs_every_tier_staffed_and_tested() {
         let url = "https://admin.sitwego.com";
         let ready: Vec<_> = TIERS.iter().map(|&t| member(t, Some(1))).collect();
-        assert!(go_live_problems(&ready, url, false, Utc::now()).is_empty());
+        assert!(
+            go_live_problems(&ready, url, true, false, Utc::now()).is_empty()
+        );
 
-        let empty = go_live_problems(&[], url, false, Utc::now());
+        let empty = go_live_problems(&[], url, true, false, Utc::now());
         assert_eq!(empty.len(), 3);
         assert!(empty[0].contains("Tier 1 has nobody"));
 
         let stale = [member(1, Some(8)), member(2, None), member(3, Some(1))];
-        let problems = go_live_problems(&stale, url, false, Utc::now());
+        let problems = go_live_problems(&stale, url, true, false, Utc::now());
         assert_eq!(problems.len(), 2);
 
         // Someone taken off the rota does not count.
         let mut off = ready.clone();
         off[2].active = false;
-        assert_eq!(go_live_problems(&off, url, false, Utc::now()).len(), 1);
+        assert_eq!(
+            go_live_problems(&off, url, true, false, Utc::now()).len(),
+            1
+        );
 
         // One tested person is enough for a tier.
         let mut two = ready.clone();
         two.push(member(1, None));
-        assert!(go_live_problems(&two, url, false, Utc::now()).is_empty());
+        assert!(
+            go_live_problems(&two, url, true, false, Utc::now()).is_empty()
+        );
     }
 
     #[test]
     fn a_local_dashboard_link_blocks_only_outside_dev() {
         let ready: Vec<_> = TIERS.iter().map(|&t| member(t, Some(1))).collect();
         let url = "http://localhost:3000";
-        assert!(go_live_problems(&ready, url, true, Utc::now()).is_empty());
-        assert_eq!(go_live_problems(&ready, url, false, Utc::now()).len(), 1);
+        assert!(
+            go_live_problems(&ready, url, true, true, Utc::now()).is_empty()
+        );
+        let problems = go_live_problems(&ready, url, true, false, Utc::now());
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("SAFETY_ADMIN_URL"));
+    }
+
+    #[test]
+    fn a_local_dashboard_link_is_fine_when_no_page_carries_it() {
+        // Voice-only paging reads the alert out; the link is never sent.
+        let ready: Vec<_> = TIERS.iter().map(|&t| member(t, Some(1))).collect();
+        for url in ["http://localhost:3000", "http://127.0.0.1:3000"] {
+            assert!(
+                go_live_problems(&ready, url, false, false, Utc::now())
+                    .is_empty()
+            );
+        }
+        // The rota still has to be ready.
+        assert_eq!(
+            go_live_problems(
+                &[],
+                "http://localhost:3000",
+                false,
+                false,
+                Utc::now()
+            )
+            .len(),
+            3
+        );
     }
 }
