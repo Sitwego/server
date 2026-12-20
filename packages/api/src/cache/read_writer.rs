@@ -14,8 +14,12 @@ use fred::types::{SortOrder, geo::*};
 use redis_store::{RedisConnectionPool, r_types::*};
 use sea_orm::Iterable;
 use std::{future::Future, sync::Arc};
+use tokio::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use utils::collections::FxHashSet;
+
+/// How often a waiting caller re-tries the lock in [`with_redis_lock_waiting`].
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 
 pub async fn with_redis_lock<F, Args, Fut, R>(
     redis: Arc<RedisConnectionPool>,
@@ -29,18 +33,47 @@ where
     Args: Send + 'static,
     Fut: Future<Output = Result<R, AppError>>,
 {
+    with_redis_lock_waiting(redis, args, c, key, exp, Duration::ZERO).await
+}
+
+/// Like [`with_redis_lock`], but a busy lock is re-tried for up to `wait`
+/// before giving up with [`AppError::LockContention`].
+///
+/// For work that is short and must run once per request, such as a driver's
+/// location update: two uploads from the same phone often land together, and
+/// queueing the second behind the first is cheaper than failing it into the
+/// client's retry loop.
+pub async fn with_redis_lock_waiting<F, Args, Fut, R>(
+    redis: Arc<RedisConnectionPool>,
+    args: Args,
+    c: F,
+    key: &str,
+    exp: i64,
+    wait: Duration,
+) -> Result<R, AppError>
+where
+    F: Fn(Args) -> Fut,
+    Args: Send + 'static,
+    Fut: Future<Output = Result<R, AppError>>,
+{
     // Generate a unique token so release_lock can verify ownership.
     let token = uuid::Uuid::new_v4().to_string();
+    let deadline = Instant::now() + wait;
 
     // Single atomic SET key token NX EX expiry — no pre-check round-trip needed.
-    let acquired = redis
-        .acquire_lock(key, &token, exp)
-        .await
-        .map_err(|e| AppError::InternalError(e.to_string()))?;
-
-    if !acquired {
-        warn!("Lock contention on key: {}", key);
-        return Err(AppError::LockContention);
+    loop {
+        let acquired = redis
+            .acquire_lock(key, &token, exp)
+            .await
+            .map_err(|e| AppError::InternalError(e.to_string()))?;
+        if acquired {
+            break;
+        }
+        if Instant::now() >= deadline {
+            warn!("Lock contention on key: {}", key);
+            return Err(AppError::LockContention);
+        }
+        tokio::time::sleep(LOCK_RETRY_INTERVAL).await;
     }
 
     info!("Acquired lock for key: {}", key);

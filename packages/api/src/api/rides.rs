@@ -48,7 +48,8 @@ use crate::{
             get_and_delete_on_going_ride_loactions, get_driver_location_info,
             get_llen, get_on_going_ride_coordinates, get_ride_info,
             ride_clean_up, set_driver_location_info,
-            set_on_going_ride_coordinates, set_ride_info, with_redis_lock,
+            set_on_going_ride_coordinates, set_ride_info,
+            with_redis_lock_waiting,
         },
     },
     dispatch::state_machine::{
@@ -174,6 +175,65 @@ pub async fn update_location_coordinates(
             && (a.lat_lng.lon - b.lat_lng.lon).0.abs() < 0.000001
     });
 
+    let exp = OffsetDateTime::now_utc().hour().to_string();
+
+    // The driver app uploads from two threads and retries every non-2xx, so
+    // two batches for one driver often arrive together. The second one waits
+    // for the first instead of failing into that retry loop.
+    let applied = with_redis_lock_waiting(
+        ctx.redis.clone(),
+        (
+            ctx.clone(),
+            driver_id.clone(),
+            driver_new_locations,
+            categories,
+        ),
+        apply_location_update,
+        &saving_driver_location_record_key(exp, driver_id.clone()),
+        60, // 60 seconds lock
+        LOCATION_LOCK_WAIT,
+    )
+    .await
+    .map_err(|err| match err {
+        // Still busy after the wait: 409, so it isn't counted as a server fault.
+        AppError::LockContention => AppError::LockContention,
+        err => {
+            tracing::error!(
+                driver_id = %driver_id.0,
+                error = %err,
+                "Error updating driver location"
+            );
+            AppError::InternalError(format!(
+                "Failed to update driver location: {:?}",
+                err
+            ))
+        }
+    })?;
+
+    Ok(Json(LocationUpdateResponse {
+        is_success: i32::from(applied),
+    }))
+}
+
+/// How long a location update waits for a concurrent update from the same
+/// driver. One update holds the lock for a few milliseconds.
+const LOCATION_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+type LocationUpdateParams = (
+    Arc<APIContext>,
+    DriverId,
+    Vec<DriverLocationUpdate>,
+    Vec<VehicleCategory>,
+);
+
+/// Applies one batch of location fixes; runs under the driver's location lock.
+///
+/// The last stored fix is read here, inside the lock, so a batch that waited
+/// behind another one drops the fixes that batch already saved.
+/// Returns whether any fix was newer than the stored one.
+async fn apply_location_update(
+    (ctx, driver_id, driver_new_locations, categories): LocationUpdateParams,
+) -> Result<bool, AppError> {
     let driver_location_info =
         get_driver_location_info(&ctx.redis.clone(), driver_id.clone()).await;
 
@@ -187,10 +247,7 @@ pub async fn update_location_coordinates(
         },
     );
 
-    let last_knonw_location = if let Some(last_location) = location_input.last()
-    {
-        last_location.clone()
-    } else {
+    let Some(last_knonw_location) = location_input.last().cloned() else {
         warn_span!("Empty Location Update", driver_id = %driver_id.0)
                 .in_scope(|| {
                     tracing::warn!(
@@ -198,11 +255,9 @@ pub async fn update_location_coordinates(
                         driver_id.0
                     );
                 });
-        // Return early if there are no new locations to process
-        return Ok(Json(LocationUpdateResponse { is_success: 0 }));
+        // Nothing newer than what is stored; there is nothing to process.
+        return Ok(false);
     };
-
-    let exp = OffsetDateTime::now_utc().hour().to_string();
 
     info!(
         tag = "Locations Update",
@@ -212,30 +267,17 @@ pub async fn update_location_coordinates(
         &categories
     );
 
-    with_redis_lock(
-        ctx.redis.clone(),
-        (
-            ctx.clone(),
-            driver_id.clone(),
-            last_knonw_location,
-            location_input,
-            driver_location_info,
-            categories,
-        ),
-        process_ride_coordinates,
-        &saving_driver_location_record_key(exp, driver_id),
-        60, // 60 seconds lock
-    )
-    .await
-    .map_err(|err| {
-        error_span!("Error updating driver location", error = %err);
-        AppError::InternalError(format!(
-            "Failed to update driver location: {:?}",
-            err
-        ))
-    })?;
+    process_ride_coordinates((
+        ctx,
+        driver_id,
+        last_knonw_location,
+        location_input,
+        driver_location_info,
+        categories,
+    ))
+    .await?;
 
-    Ok(Json(LocationUpdateResponse { is_success: 1 }))
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize)]
