@@ -90,6 +90,8 @@ pub enum DispatchState {
         radius_km: f64,
     },
     AcquiringDriver,
+    /// Nobody to offer to, but the rider can still wait: look again shortly.
+    AwaitingSupply,
     OfferingRide {
         driver_id: String,
         deadline: Instant,
@@ -182,6 +184,57 @@ pub struct DispatchStateMachine {
     current_radius: f64,
     max_radius: f64,
     cancelled: bool, // The request was cancelled, so dispatch must stop
+    /// Until when an exhausted search keeps looking for drivers who come
+    /// online. Already past when the request doesn't wait.
+    supply_deadline: Instant,
+    /// The search was exhausted at least once and is looking again.
+    rechecking: bool,
+    /// Drivers who declined this request or let its offer time out.
+    unaccepted: HashSet<String>,
+}
+
+const START_RADIUS_M: f64 = 2_000.0;
+
+/// How often an exhausted search looks again for drivers who came online. The
+/// driver app pings every 10s and pings are stored every 5s, so looking much
+/// more often gains little.
+const SUPPLY_RECHECK: Duration = Duration::from_secs(3);
+
+/// Dispatch slots that requests waiting for supply leave free. Each running
+/// dispatch holds a slot until it ends, so without this a burst of unserved
+/// requests would hold up the ones that do have drivers nearby.
+const SLOTS_KEPT_FREE: usize = 25;
+
+/// How a pause between two searches ended.
+#[derive(Debug, PartialEq, Eq)]
+enum PauseEnd {
+    Elapsed,
+    Cancelled,
+    ChannelClosed,
+}
+
+/// Wait between two searches, ending at once if the rider cancels. No offer
+/// is open, so an accept arriving now cannot count and is refused.
+async fn pause_search(
+    rx: &mut broadcast::Receiver<DispatchEvent>,
+    pause: Duration,
+) -> PauseEnd {
+    let until = Instant::now() + pause;
+    loop {
+        match tokio::time::timeout_at(until, rx.recv()).await {
+            Err(_) => return PauseEnd::Elapsed,
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return PauseEnd::ChannelClosed;
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Ok(DispatchEvent::CancelRequest)) => {
+                return PauseEnd::Cancelled;
+            }
+            Ok(Ok(DispatchEvent::DriverResponse(r))) => {
+                r.reply.send(AcceptOutcome::Lost);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +375,7 @@ impl DispatchStateMachine {
         rx: broadcast::Receiver<DispatchEvent>,
         max_attempts: usize,
         dispatch_timeout_secs: u64,
+        supply_wait: Duration,
         pickup_location: GeoPoint,
         vc: Option<Vec<VehicleCategory>>,
         api_ctx: Arc<APIContext>,
@@ -349,10 +403,30 @@ impl DispatchStateMachine {
             dispatch_deadline: now + Duration::from_secs(dispatch_timeout_secs),
             max_attempts,
             attempts: 0,
-            current_radius: 2_000.0, // Start with 2km in meters
-            max_radius: 20_000.0,    // Max 20km in meters
+            current_radius: START_RADIUS_M,
+            max_radius: 20_000.0, // Max 20km in meters
             cancelled: false,
+            supply_deadline: now + supply_wait,
+            rechecking: false,
+            unaccepted: HashSet::new(),
         }
+    }
+
+    /// Whether an exhausted search may look again instead of giving up.
+    fn may_await_supply(&self) -> bool {
+        if Instant::now() + SUPPLY_RECHECK >= self.supply_deadline {
+            return false;
+        }
+        let free = self.api_ctx.dispatcher_queue.semaphore.available_permits();
+        if free < SLOTS_KEPT_FREE {
+            warn!(
+                request_id = %self.request_id,
+                free_slots = free,
+                "Dispatch is busy, not waiting for drivers to come online"
+            );
+            return false;
+        }
+        true
     }
 
     /// Cleanup current driver if in OfferingRide state
@@ -418,6 +492,14 @@ impl DispatchStateMachine {
         let mut seen = HashSet::new();
         nearby_drivers
             .retain(|driver| seen.insert(driver.driver_id.0.to_string()));
+
+        // Their cooldown is far shorter than the wait, so without this someone
+        // who declined would be offered the same ride again and again, each
+        // time lowering their acceptance rate.
+        if self.rechecking {
+            nearby_drivers
+                .retain(|d| !self.unaccepted.contains(&d.driver_id.0));
+        }
 
         // Filter out drivers whose personal radius preference excludes this pickup.
         // `distance` is in metres from the geo search; `max_ride_radius_km` is in km.
@@ -1036,6 +1118,8 @@ impl DispatchStateMachine {
                                 self.state = DispatchState::Searching {
                                     radius_km: self.current_radius,
                                 };
+                            } else if self.may_await_supply() {
+                                self.state = DispatchState::AwaitingSupply;
                             } else {
                                 warn!(
                                     request_id = %self.request_id,
@@ -1052,6 +1136,26 @@ impl DispatchStateMachine {
                             );
                             tokio::time::sleep(Duration::from_millis(500))
                                 .await;
+                        }
+                    }
+                }
+
+                DispatchState::AwaitingSupply => {
+                    match pause_search(&mut self.event_receiver, SUPPLY_RECHECK)
+                        .await
+                    {
+                        PauseEnd::Elapsed => {
+                            self.rechecking = true;
+                            self.current_radius = START_RADIUS_M;
+                            self.state = DispatchState::Searching {
+                                radius_km: self.current_radius,
+                            };
+                        }
+                        PauseEnd::Cancelled => {
+                            return self.finish_cancelled().await;
+                        }
+                        PauseEnd::ChannelClosed => {
+                            return DispatchResult::ChannelClosed;
                         }
                     }
                 }
@@ -1130,6 +1234,8 @@ impl DispatchStateMachine {
                                 self.state = DispatchState::Searching {
                                     radius_km: self.current_radius,
                                 };
+                            } else if self.may_await_supply() {
+                                self.state = DispatchState::AwaitingSupply;
                             } else {
                                 warn!(
                                     request_id = %self.request_id,
@@ -1207,6 +1313,7 @@ impl DispatchStateMachine {
                                             "Driver rejected ride"
                                         );
                                         self.record_unaccepted_offer(&current_driver_id).await;
+                                        self.unaccepted.insert(current_driver_id.clone());
 
                                         if let Err(e) = self.mgr.release_driver(
                                             &current_driver_id,
@@ -1319,6 +1426,7 @@ impl DispatchStateMachine {
                             }
 
                             self.ride_request_timout_hadler(&current_driver_id).await;
+                            self.unaccepted.insert(current_driver_id);
 
                             self.state = DispatchState::AcquiringDriver;
                         }
@@ -1928,6 +2036,25 @@ mod tests {
             wait_out_grace(&mut rx, "d1", Duration::from_millis(20)).await;
         assert!(matches!(outcome, GraceOutcome::Expired));
         assert_eq!(decision.await.unwrap(), AcceptOutcome::Lost);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_the_pause_between_searches() {
+        let (tx, mut rx) = broadcast::channel(8);
+        // A late accept is refused, and does not end the pause.
+        let (accept, answer) = accept_from("d1");
+        tx.send(accept).unwrap();
+        tx.send(DispatchEvent::CancelRequest).unwrap();
+        let end = pause_search(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(end, PauseEnd::Cancelled);
+        assert_eq!(answer.await, Ok(AcceptOutcome::Lost));
+
+        let end = pause_search(&mut rx, Duration::from_millis(20)).await;
+        assert_eq!(end, PauseEnd::Elapsed);
+
+        drop(tx);
+        let end = pause_search(&mut rx, Duration::from_secs(5)).await;
+        assert_eq!(end, PauseEnd::ChannelClosed);
     }
 
     #[tokio::test]

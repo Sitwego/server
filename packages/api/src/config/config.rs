@@ -300,6 +300,15 @@ pub struct Config {
     /// Unset: `ORIGIN`.
     #[serde(default)]
     pub trip_share_base_url: Option<String>,
+    /// Keeps a confirmed request searching when no driver is available, so a
+    /// driver who comes online meanwhile gets it. Off by default: the search
+    /// ends as soon as nobody is found.
+    #[serde(default)]
+    pub dispatch_supply_wait_enabled: bool,
+    /// How long such a search lasts, at most
+    /// [`MAX_DISPATCH_SUPPLY_WAIT_SECS`].
+    #[serde(default = "default_dispatch_supply_wait_secs")]
+    pub dispatch_supply_wait_secs: u64,
     /// Records drivers well off the planned route during a trip and tells the
     /// rider (`tracking::route_deviation`). Off by default: turn it on once
     /// the dashboard shows deviations.
@@ -471,6 +480,14 @@ fn default_safety_page_channels() -> String {
     "call,sms".to_string()
 }
 
+fn default_dispatch_supply_wait_secs() -> u64 {
+    120
+}
+
+/// Leaves room for one last offer (20s plus 15s grace) before dispatch's own
+/// 300s limit.
+pub const MAX_DISPATCH_SUPPLY_WAIT_SECS: u64 = 240;
+
 fn default_safety_admin_url() -> String {
     "http://localhost:3000".to_string()
 }
@@ -508,6 +525,17 @@ impl Config {
     /// environments only, so an unset or mistyped one counts as real.
     pub fn allows_simulators(&self) -> bool {
         self.is_dev() || self.app_env == "test"
+    }
+
+    /// How long an unserved request waits for a driver to come online; zero
+    /// when that is switched off.
+    pub fn dispatch_supply_wait(&self) -> std::time::Duration {
+        let secs = if self.dispatch_supply_wait_enabled {
+            self.dispatch_supply_wait_secs.min(MAX_DISPATCH_SUPPLY_WAIT_SECS)
+        } else {
+            0
+        };
+        std::time::Duration::from_secs(secs)
     }
 
     /// Whether outbound email is configured (a Resend key is present).

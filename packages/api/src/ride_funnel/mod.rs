@@ -162,16 +162,42 @@ pub async fn begin_search(
     }
 }
 
+/// The area a pickup is in: its coordinates rounded to two decimals, about a
+/// kilometre. Enough to see where riders find no vehicles without keeping
+/// where anyone was standing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickupArea {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl PickupArea {
+    pub fn of(p: &GeoPoint) -> Self {
+        let round = |deg: f64| (deg * 100.0).round() / 100.0;
+        Self {
+            lat: round(p.lat.0),
+            lon: round(p.lon.0),
+        }
+    }
+}
+
+/// Record what a search showed the rider, and where the pickup was when it
+/// showed no vehicles.
 pub async fn finish_search(
     ctx: &Arc<APIContext>,
     rider_id: &str,
     search_id: &str,
     outcome: SearchOutcome,
     options_count: Option<usize>,
+    pickup: &GeoPoint,
 ) {
+    let unserved_area = (outcome == SearchOutcome::NoAvailability)
+        .then(|| PickupArea::of(pickup));
     let count = options_count.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-    if let Err(err) =
-        ctx.db.finish_search(search_id, rider_id, outcome, count).await
+    if let Err(err) = ctx
+        .db
+        .finish_search(search_id, rider_id, outcome, count, unserved_area)
+        .await
     {
         tracing::error!(
             tag = "ride_funnel",
@@ -351,6 +377,19 @@ mod tests {
             countable_search(Some(id), &nairobi, &point(0.0, 181.0)),
             None
         );
+    }
+
+    #[test]
+    fn a_pickup_area_hides_the_exact_spot() {
+        let area = PickupArea::of(&point(-1.28637, 36.81722));
+        assert_eq!(
+            area,
+            PickupArea {
+                lat: -1.29,
+                lon: 36.82
+            }
+        );
+        assert_eq!(area, PickupArea::of(&point(-1.2941, 36.8151)));
     }
 
     #[test]

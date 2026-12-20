@@ -14,7 +14,7 @@ use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, FromQueryResult, Statement, Value,
 };
 
-use crate::ride_funnel::{AttemptEnd, SearchOutcome};
+use crate::ride_funnel::{AttemptEnd, PickupArea, SearchOutcome};
 
 fn db_err(err: impl std::fmt::Display) -> AppError {
     AppError::DatabaseError(err.to_string())
@@ -143,12 +143,15 @@ pub trait RideFunnelQueries {
 
     /// What the search showed the rider. Only ever ranks up, so a retry that
     /// found options replaces an earlier failure and never the reverse.
+    /// `unserved_area` is for a search that showed no vehicles; a retry that
+    /// finds some clears it.
     fn finish_search(
         &self,
         search_id: &str,
         rider_id: &str,
         outcome: SearchOutcome,
         options_count: Option<i32>,
+        unserved_area: Option<PickupArea>,
     ) -> impl Future<Output = Result<(), AppError>> + Send;
 
     /// A booking request the backend accepted for dispatch. The search link
@@ -249,10 +252,13 @@ impl RideFunnelQueries for Database {
         rider_id: &str,
         outcome: SearchOutcome,
         options_count: Option<i32>,
+        unserved_area: Option<PickupArea>,
     ) -> Result<(), AppError> {
         self.conn()
             .execute(stmt(
-                "UPDATE ride_searches SET outcome = $3, options_count = $4 \
+                "UPDATE ride_searches SET outcome = $3, options_count = $4, \
+                     unserved_lat = $5::float8::numeric(5,2), \
+                     unserved_lon = $6::float8::numeric(5,2) \
                  WHERE id = $1 AND rider_id = $2 \
                    AND array_position(ARRAY['pending', 'error', \
                          'no_availability', 'options_returned'], outcome) \
@@ -263,6 +269,8 @@ impl RideFunnelQueries for Database {
                     rider_id.into(),
                     outcome.as_str().into(),
                     options_count.into(),
+                    unserved_area.map(|a| a.lat).into(),
+                    unserved_area.map(|a| a.lon).into(),
                 ],
             ))
             .await

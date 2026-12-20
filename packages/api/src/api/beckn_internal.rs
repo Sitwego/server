@@ -290,6 +290,8 @@ async fn beckn_ride_request(
         request,
         ride_search_result,
         response_rx,
+        // The network sets its own search window, so these don't wait.
+        supply_wait: std::time::Duration::ZERO,
     };
     ctx.dispatcher_queue.enqueue_dispatch(dispatch_job).await.map_err(
         |err| {
