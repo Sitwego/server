@@ -1,3 +1,4 @@
+use crate::standby::alerts::AlertMode;
 use std::path::PathBuf;
 
 use aws::AwsCredentials;
@@ -305,6 +306,28 @@ pub struct Config {
     /// shift ends plainly offline. Saved choices are kept.
     #[serde(default)]
     pub driver_standby_enabled: bool,
+    /// What happens when a confirmed request finds no driver: `off`, or
+    /// `dry_run` to record which Standby drivers would be alerted. Nothing is
+    /// sent either way. Needs `driver_standby_enabled`, and
+    /// `dispatch_supply_wait_enabled`, without which no search outlives a
+    /// shortage.
+    #[serde(default)]
+    pub driver_standby_alerts: AlertMode,
+    /// Drivers alerted at a time.
+    #[serde(default = "default_driver_standby_alert_batch")]
+    pub driver_standby_alert_batch: u16,
+    /// When to alert a second and last batch, if there is still no driver.
+    #[serde(default = "default_driver_standby_second_batch_secs")]
+    pub driver_standby_second_batch_secs: u32,
+    /// No alert with less of the rider's search left than this.
+    #[serde(default = "default_driver_standby_min_secs_left")]
+    pub driver_standby_min_secs_left: u32,
+    /// Between two alerts to one driver.
+    #[serde(default = "default_driver_standby_cooldown_mins")]
+    pub driver_standby_cooldown_mins: u32,
+    /// Alerts to one driver in a Nairobi day.
+    #[serde(default = "default_driver_standby_daily_cap")]
+    pub driver_standby_daily_cap: u16,
     /// Keeps a confirmed request searching when no driver is available, so a
     /// driver who comes online meanwhile gets it. Off by default: the search
     /// ends as soon as nobody is found.
@@ -483,6 +506,26 @@ pub enum SafetySmsProvider {
 
 fn default_safety_page_channels() -> String {
     "call,sms".to_string()
+}
+
+fn default_driver_standby_alert_batch() -> u16 {
+    2
+}
+
+fn default_driver_standby_second_batch_secs() -> u32 {
+    15
+}
+
+fn default_driver_standby_min_secs_left() -> u32 {
+    20
+}
+
+fn default_driver_standby_cooldown_mins() -> u32 {
+    240
+}
+
+fn default_driver_standby_daily_cap() -> u16 {
+    2
 }
 
 fn default_dispatch_supply_wait_secs() -> u64 {

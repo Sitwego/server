@@ -22,9 +22,13 @@ use api::dispatch::state_machine::{
 use api::helper::create_bucket_key;
 use api::queries::driver_stats::DriverStatsQueries;
 use api::queries::ride_funnel::RideFunnelQueries;
+use api::standby::alerts::AlertMode;
 use api::types::{DriverLocationMap, TimeStamp, VehicleCategory};
 use chrono::Utc;
-use common::{run, seed_driver, seed_rider, test_config, test_context};
+use common::{
+    run, seed_driver, seed_rider, seed_standby_area, seed_standby_driver,
+    test_config, test_context,
+};
 use fred::interfaces::StreamsInterface;
 use fred::types::geo::{GeoPosition, GeoValue};
 use redis_store::r_types::{GeoPoint, Latitude, Longitude, Radius};
@@ -42,7 +46,18 @@ const PILOT_WAIT: Duration = Duration::from_secs(120);
 
 async fn context() -> Arc<APIContext> {
     static SHARED: OnceCell<Arc<APIContext>> = OnceCell::const_new();
-    SHARED.get_or_init(|| test_context(|_| ())).await.clone()
+    SHARED
+        .get_or_init(|| {
+            // Standby's dry run is on throughout: it must change nothing that
+            // the tests of dispatch itself look at.
+            test_context(|c| {
+                c.driver_standby_enabled = true;
+                c.driver_standby_alerts = AlertMode::DryRun;
+                c.driver_standby_second_batch_secs = 4;
+            })
+        })
+        .await
+        .clone()
 }
 
 fn point(lat: f64, lon: f64) -> GeoPoint {
@@ -381,6 +396,66 @@ fn a_driver_who_declined_is_not_asked_again_but_the_next_one_is() {
             .await
             .as_deref(),
             Some("1")
+        );
+    })
+}
+
+/// Two batches of Standby drivers are chosen while nobody is online, and one
+/// of them coming online gets the request like anyone else.
+#[test]
+fn a_shortage_is_matched_to_standby_drivers_without_telling_them() {
+    run(async {
+        let ctx = context().await;
+        let pickup = somewhere();
+        let area = seed_standby_area(&ctx.db, pickup.lat.0, pickup.lon.0).await;
+        for _ in 0..3 {
+            seed_standby_driver(&ctx.db, &area, "Bike").await;
+        }
+        let ride_id = request_boda(&ctx, pickup, PILOT_WAIT).await;
+        sleep(Duration::from_secs(12)).await;
+        assert_eq!(
+            text(
+                &ctx,
+                "SELECT string_agg(batch || ':' || outcome || ':' || eligible \
+                     || ':' || (SELECT COUNT(*) FROM standby_alerts a \
+                                WHERE a.check_id = c.id), ' ' ORDER BY batch) \
+                     AS v \
+                 FROM standby_checks c WHERE request_id = $1",
+                &ride_id
+            )
+            .await
+            .as_deref(),
+            Some("1:alerted:3:2 2:alerted:1:1")
+        );
+
+        let driver = boda_goes_online(&ctx, pickup).await;
+        assert!(offered(&ctx, &driver, Duration::from_secs(10)).await);
+        assert_eq!(accept(&ctx, &ride_id, &driver).await, AcceptOutcome::Won);
+    })
+}
+
+/// A request with a driver at hand is no business of Standby's.
+#[test]
+fn a_request_that_finds_a_driver_raises_no_shortage() {
+    run(async {
+        let ctx = context().await;
+        let pickup = somewhere();
+        let area = seed_standby_area(&ctx.db, pickup.lat.0, pickup.lon.0).await;
+        seed_standby_driver(&ctx.db, &area, "Bike").await;
+        let driver = boda_goes_online(&ctx, pickup).await;
+        let ride_id = request_boda(&ctx, pickup, PILOT_WAIT).await;
+        assert!(offered(&ctx, &driver, Duration::from_secs(10)).await);
+        assert_eq!(accept(&ctx, &ride_id, &driver).await, AcceptOutcome::Won);
+        assert!(search_ends(&ctx, &ride_id, Duration::from_secs(5)).await);
+        assert_eq!(
+            text(
+                &ctx,
+                "SELECT MIN(outcome) AS v FROM standby_checks \
+                 WHERE request_id = $1",
+                &ride_id
+            )
+            .await,
+            None
         );
     })
 }

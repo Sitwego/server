@@ -46,6 +46,7 @@ use crate::{
         get_fair_estimates::GetFairEstimates, ride::RideQueries,
     },
     schemas::{driver_stats, location, profile, ride_request},
+    standby::alerts::{self, Limits, Shortage, ShortageClock},
     types::{
         DriverId, NearbyDriverWithStat, RideId, TimeStamp, VehicleCategory,
     },
@@ -191,6 +192,7 @@ pub struct DispatchStateMachine {
     rechecking: bool,
     /// Drivers who declined this request or let its offer time out.
     unaccepted: HashSet<String>,
+    shortage: ShortageClock,
 }
 
 const START_RADIUS_M: f64 = 2_000.0;
@@ -409,6 +411,7 @@ impl DispatchStateMachine {
             supply_deadline: now + supply_wait,
             rechecking: false,
             unaccepted: HashSet::new(),
+            shortage: ShortageClock::default(),
         }
     }
 
@@ -427,6 +430,33 @@ impl DispatchStateMachine {
             return false;
         }
         true
+    }
+
+    /// Have Standby drivers looked up for this request, when that is due.
+    /// Costs dispatch nothing: the work runs in its own task.
+    fn raise_shortage(&mut self) {
+        let Some(limits) = Limits::from_config(&self.api_ctx.config) else {
+            return;
+        };
+        let Some((batch, began_at)) =
+            self.shortage.due(Instant::now(), limits.second_batch_after)
+        else {
+            return;
+        };
+        let shortage = Shortage {
+            request_id: self.request_id.clone(),
+            rider_id: self.rider_id.clone(),
+            lat: self.pickup_location.lat.0,
+            lon: self.pickup_location.lon.0,
+            categories: self.vehicle_type.clone().unwrap_or_default(),
+            declined: self.unaccepted.iter().cloned().collect(),
+            batch,
+            began_at,
+            time_left: self
+                .supply_deadline
+                .saturating_duration_since(Instant::now()),
+        };
+        alerts::spawn(self.api_ctx.clone(), shortage, limits);
     }
 
     /// Cleanup current driver if in OfferingRide state
@@ -1141,6 +1171,7 @@ impl DispatchStateMachine {
                 }
 
                 DispatchState::AwaitingSupply => {
+                    self.raise_shortage();
                     match pause_search(&mut self.event_receiver, SUPPLY_RECHECK)
                         .await
                     {

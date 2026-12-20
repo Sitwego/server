@@ -13,7 +13,10 @@
 //! - **Going offline turns it off** too, unless the driver chose Standby.
 //! - Areas and hours are kept through all of it.
 //!
-//! Sending alerts is not built yet. Storage is in `queries::standby`.
+//! Whom to alert is decided in [`alerts`]; sending is not built yet. Storage
+//! is in `queries::standby`.
+
+pub mod alerts;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 use serde::{Deserialize, Serialize};

@@ -6,5 +6,6 @@ pub mod ride_display_reaper;
 pub mod route_deviation_sweep;
 pub mod safety_escalator;
 pub mod safety_retention;
+pub mod standby_retention;
 pub mod sub_runner;
 pub mod trip_share_sweep;

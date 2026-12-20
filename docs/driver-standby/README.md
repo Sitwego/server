@@ -3,11 +3,13 @@
 A driver who is off shift can ask to be told when riders need one in the areas
 and hours they chose. Code: `packages/api/src/standby/` (rules),
 `src/db/queries/standby.rs` (storage), `src/api/driver_standby.rs` (routes),
-`src/api/admin/standby_areas.rs` (areas). Migration
-`202612201300000_driver_standby.sql`.
+`src/api/admin/standby_areas.rs` (areas), `src/standby/alerts.rs` and
+`src/db/queries/standby_alerts.rs` (whom to alert). Migrations
+`202612201300000_driver_standby.sql` and `202612201400000_standby_alerts.sql`.
 
-**Built:** areas, preferences, consent rules, push token upkeep.
-**Not built:** choosing whom to alert and sending anything.
+**Built:** areas, preferences, consent rules, push token upkeep, choosing whom
+to alert (dry run).
+**Not built:** sending anything, the driver app's screens, the admin report.
 
 ## Rules
 
@@ -32,6 +34,57 @@ and hours they chose. Code: `packages/api/src/standby/` (rules),
 | Env | Default | |
 |---|---|---|
 | `DRIVER_STANDBY_ENABLED` | `false` | Off: the driver routes answer 404 and every shift ends offline. Saved choices are kept. |
+| `DRIVER_STANDBY_ALERTS` | `off` | `dry_run` records whom an alert would go to. There is no live mode yet. Needs the switch above and `DISPATCH_SUPPLY_WAIT_ENABLED`. |
+| `DRIVER_STANDBY_ALERT_BATCH` | `2` | Drivers per batch. |
+| `DRIVER_STANDBY_SECOND_BATCH_SECS` | `15` | When the second and last batch is due. |
+| `DRIVER_STANDBY_MIN_SECS_LEFT` | `20` | No alert with less of the search left. |
+| `DRIVER_STANDBY_COOLDOWN_MINS` | `240` | Between two alerts to one driver. |
+| `DRIVER_STANDBY_DAILY_CAP` | `2` | Alerts to one driver per Nairobi day. |
+
+## Whom to alert
+
+Dispatch raises a shortage when a confirmed request has nobody left to offer to
+and the rider can still wait, and again 15 seconds later if that is still so.
+A request that ends, is cancelled or finds a driver raises nothing more.
+Estimates never do, and neither do Beckn bookings, which don't wait. Dispatch
+only starts the check; the work runs in its own task.
+
+Each check finds the active areas holding the pickup and takes the drivers on
+Standby for them, those alerted longest ago first and at random among equals. A
+driver is left out for the first of these that applies:
+
+`may_not_work`, `other_vehicle`, `online`, `on_trip`, `out_of_hours`,
+`unreachable` (no push token, or the phone hasn't said it shows notifications),
+`declined` (this request), `already_alerted` (for this request), `daily_cap`,
+`cooldown`.
+
+Until an app build sends `notifications_enabled`, every driver is
+`unreachable`.
+
+A rider who books again within 10 minutes of a request that alerted drivers
+alerts nobody more (`repeat`).
+
+### Reading the dry run
+
+Every check is a row in `standby_checks`, and every driver it chose one in
+`standby_alerts`. A dry run keeps its own cooldowns and daily limits, so it
+behaves like the real thing without using up anyone's real alerts. Rows are
+deleted after 90 days.
+
+```sql
+-- What happened to requests that found nobody, by day and area.
+SELECT (c.checked_at AT TIME ZONE 'Africa/Nairobi')::date AS day,
+       COALESCE(a.name, '(outside areas)') AS area, c.outcome,
+       COUNT(DISTINCT c.request_id) AS requests
+FROM standby_checks c LEFT JOIN standby_areas a ON a.id = c.area_id
+WHERE c.batch = 1
+GROUP BY 1, 2, 3 ORDER BY 1 DESC, 4 DESC;
+
+-- Why drivers on Standby were left out.
+SELECT r.key AS reason, SUM(r.value::int) AS times
+FROM standby_checks c, jsonb_each_text(c.held_back) r
+GROUP BY 1 ORDER BY 2 DESC;
+```
 
 ## Driver routes
 
@@ -86,5 +139,8 @@ These apply to every push, with the switch on or off:
 
 ## Rollback
 
-Set `DRIVER_STANDBY_ENABLED=false` and restart. To remove the tables and every
-saved choice, see `rollback/202612201300000_driver_standby_rollback.sql`.
+Set `DRIVER_STANDBY_ALERTS=off` to stop the checks, or
+`DRIVER_STANDBY_ENABLED=false` to stop everything, and restart. To remove the
+tables, run `rollback/202612201400000_standby_alerts_rollback.sql` and then
+`rollback/202612201300000_driver_standby_rollback.sql`. The second deletes every
+saved choice.

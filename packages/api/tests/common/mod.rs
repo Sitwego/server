@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock};
 
 use api::APIContext;
 use api::config::config::Config;
+use api::queries::standby::{self, AreaInput, SaveArea};
 use api::schemas::promotions::{
     self, PromotionChannel, PromotionDiscountType, PromotionStatus,
 };
@@ -171,6 +172,70 @@ pub async fn seed_driver(db: &Database) -> String {
         .await
         .expect("seed driver");
     id
+}
+
+/// An active Standby area of 3 km around a point.
+pub async fn seed_standby_area(db: &Database, lat: f64, lon: f64) -> String {
+    let area = AreaInput {
+        name: format!("Area {}", ulid_string()),
+        lat,
+        lon,
+        radius_m: 3_000,
+        active: true,
+    };
+    match standby::save_area(db, None, &area).await.expect("save area") {
+        SaveArea::Saved(id) => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A driver who can be alerted at any hour for `area_id`.
+pub async fn seed_standby_driver(
+    db: &Database,
+    area_id: &str,
+    category: &str,
+) -> String {
+    let id = seed_driver(db).await;
+    for sql in [
+        "UPDATE driver SET activated = TRUE WHERE id = $1",
+        "UPDATE profile SET device_token = 'token-' || id, \
+             push_permission = TRUE WHERE id = $1",
+        "INSERT INTO driver_standby (driver_id, enabled, enabled_at) \
+         VALUES ($1, TRUE, NOW())",
+        "INSERT INTO driver_standby_slots \
+         VALUES ($1, 127, 0, 1440)",
+    ] {
+        exec(db, sql, vec![id.as_str().into()]).await;
+    }
+    exec(
+        db,
+        "INSERT INTO driver_standby_areas (driver_id, area_id) \
+         VALUES ($1, $2)",
+        vec![id.as_str().into(), area_id.into()],
+    )
+    .await;
+    seed_vehicle(db, &id, category).await;
+    exec(
+        db,
+        "INSERT INTO vehicle_category_mappings \
+             (vehicle_id, category, driver_id, is_active) \
+         SELECT id, $2::vehicle_category, driver_id, TRUE FROM vehicle \
+         WHERE driver_id = $1",
+        vec![id.as_str().into(), category.into()],
+    )
+    .await;
+    id
+}
+
+pub async fn exec(db: &Database, sql: &str, values: Vec<sea_orm::Value>) {
+    db.conn()
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            sql,
+            values,
+        ))
+        .await
+        .expect(sql);
 }
 
 /// Insert one version of a typed driver document, exactly the way the upload

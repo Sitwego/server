@@ -315,6 +315,9 @@ pub(crate) async fn update_subscriptions(
     // Revokes share links on ended trips and deletes old ones. Always on.
     api::jobs::trip_share_sweep::schedule(&scheduler, ctx.clone()).await?;
 
+    // Deletes old Standby checks. Always on.
+    api::jobs::standby_retention::schedule(&scheduler, ctx.clone()).await?;
+
     // Ends sessions whose pings have stopped and repairs missed transitions.
     // Always on: without it a driver whose phone died would accrue
     // "available" time, and stay in the dispatch pool, indefinitely.
