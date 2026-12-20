@@ -238,8 +238,9 @@ it is logged as `ride_display_client_stats` (names and numbers only).
 
 Known gaps, unchanged by this feature: there is no rider logout endpoint, so
 a signed-out device keeps its token until another sign-in replaces it (the
-app drops snapshots for any account but the signed-in one); and invalid
-tokens reported by FCM are not removed (Gorush `feedback_hook_url` is unset).
+app drops snapshots for any account but the signed-in one). Tokens FCM reports
+as gone are removed only when Gorush runs in sync mode: see "Push tokens" in
+`docs/driver-standby/README.md`.
 
 ## Configuration
 

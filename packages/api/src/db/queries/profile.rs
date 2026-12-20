@@ -52,6 +52,7 @@ pub trait ProfileQueries {
         device_type: String,
         device_token: String,
         app_version: Option<String>,
+        push_permission: Option<bool>,
     ) -> impl std::future::Future<Output = utils::Result<()>> + Send;
 }
 
@@ -183,34 +184,32 @@ impl ProfileQueries for Database {
         device_type: String,
         device_token: String,
         app_version: Option<String>,
+        push_permission: Option<bool>,
     ) -> utils::Result<()> {
-        let id = profile_id.to_owned();
-        self.transaction(move |tx| {
-            let id = id.clone();
-            let device_type = device_type.clone();
-            let device_token = device_token.clone();
-            let app_version = app_version.clone();
-            async move {
-                let profile = profile::Entity::find_by_id(&id)
-                    .one(&*tx)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Profile not found: {id}")
-                    })?;
-
-                let mut active: profile::ActiveModel = profile.into();
-                active.client_device_type = ActiveValue::Set(Some(device_type));
-                active.device_token = ActiveValue::Set(Some(device_token));
-                // Absent from builds that predate it: leave what is stored.
-                if let Some(app_version) = app_version {
-                    active.backend_app_version =
-                        ActiveValue::Set(Some(app_version));
-                }
-                active.update(&*tx).await?;
-                Ok(())
-            }
-        })
-        .await
+        // One statement rather than a SERIALIZABLE transaction, which failed
+        // when phones registered at the same time as unrelated writes.
+        let mut set = profile::ActiveModel {
+            client_device_type: ActiveValue::Set(Some(device_type)),
+            device_token: ActiveValue::Set(Some(device_token)),
+            push_permission: ActiveValue::Set(push_permission),
+            // Not `Default::default()`, which sets `created_at` as well.
+            ..ActiveModelTrait::default()
+        };
+        // Absent from builds that predate it: leave what is stored.
+        if let Some(app_version) = app_version {
+            set.backend_app_version = ActiveValue::Set(Some(app_version));
+        }
+        let updated = profile::Entity::update_many()
+            .set(set)
+            .filter(profile::Column::Id.eq(profile_id))
+            .exec(self.conn())
+            .await?;
+        if updated.rows_affected == 0 {
+            return Err(
+                anyhow::anyhow!("Profile not found: {profile_id}").into()
+            );
+        }
+        Ok(())
     }
 
     async fn check_hash_exists(

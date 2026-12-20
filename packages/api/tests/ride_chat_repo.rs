@@ -569,6 +569,7 @@ async fn a_reported_app_version_is_kept_until_a_new_one_arrives() {
         "android".into(),
         "t1".into(),
         Some("0.0.78".into()),
+        None,
     )
     .await
     .unwrap();
@@ -578,7 +579,7 @@ async fn a_reported_app_version_is_kept_until_a_new_one_arrives() {
     );
 
     // A call without a version (an old build) leaves it alone.
-    db.update_device_info(&user, "android".into(), "t2".into(), None)
+    db.update_device_info(&user, "android".into(), "t2".into(), None, None)
         .await
         .unwrap();
     assert_eq!(

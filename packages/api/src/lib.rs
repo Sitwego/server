@@ -21,6 +21,7 @@ pub mod ride_display;
 pub mod ride_funnel;
 pub mod safety;
 pub mod simd_json;
+pub mod standby;
 pub mod tracking;
 pub mod types;
 use cache::process_on_going_ride_coordinates::OnGoingRideCoordinatesData;

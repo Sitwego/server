@@ -16,8 +16,10 @@
 //! or "how many campaigns exist" will be answered by whatever another test —
 //! or a previous run — happened to leave behind. Filter to your own ids.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use api::APIContext;
+use api::config::config::Config;
 use api::schemas::promotions::{
     self, PromotionChannel, PromotionDiscountType, PromotionStatus,
 };
@@ -69,6 +71,73 @@ pub async fn connect_redis() -> Arc<RedisConnectionPool> {
         .await
         .expect("connect to test Redis (is one running?)"),
     )
+}
+
+/// The API's configuration with every optional feature at its default, pointed
+/// at the test database and Redis.
+pub fn test_config() -> Config {
+    let redis_port =
+        std::env::var("TEST_REDIS_PORT").unwrap_or_else(|_| "6379".into());
+    let database_url = test_database_url();
+    let vars = [
+        ("DATABASE_URL", database_url.as_str()),
+        ("DATABASE_MAX_CONNECTIONS", "10"),
+        ("ORIGIN", "http://localhost"),
+        ("APP_ENV", "test"),
+        ("REDIS_HOST", "127.0.0.1"),
+        ("REDIS_PORT", redis_port.as_str()),
+        ("REDIS_POOL_SIZE", "5"),
+        ("REDIS_PARTITION", "0"),
+        ("RECONNECT_MAX_ATTEMPTS", "3"),
+        ("RECONNECT_DELAY", "100"),
+        ("EXP_TTL", "600"),
+        ("DEFAULT_TTL", "600"),
+        ("DEFAULT_HASH_TTL", "600"),
+        ("STREAM_READ_COUNT", "10"),
+        ("PORT", "0"),
+        ("KMS_KEY_ID", "test"),
+        ("BUCKET", "test"),
+        ("JWT_SECRETE_KEY", "test"),
+        ("AWS_REGION", "test"),
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        // Nothing listens here: no test may send a real push or message.
+        ("GORUSH_URL", "http://127.0.0.1:9"),
+        ("TWILIO_ACCOUNT_SID", "test"),
+        ("TWILIO_AUTH_TOKEN", "test"),
+        ("TWILIO_VERIFY_SERVICE_SID", "test"),
+        ("OTP_API_KEY", "test"),
+    ];
+    envy::from_iter(vars.map(|(k, v)| (k.to_string(), v.to_string())))
+        .expect("test config")
+}
+
+/// Runs a test on one runtime shared by the whole binary, so that its tests can
+/// also share one `test_context`: each holds 50 Redis connections and about
+/// 700 MB.
+pub fn run<F: Future>(test: F) -> F::Output {
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> =
+        LazyLock::new(|| tokio::runtime::Runtime::new().expect("test runtime"));
+    RUNTIME.block_on(test)
+}
+
+/// A whole API context, for tests that go through handlers or dispatch.
+pub async fn test_context(
+    configure: impl FnOnce(&mut Config),
+) -> Arc<APIContext> {
+    static ROUTES: std::sync::Once = std::sync::Once::new();
+    // SAFETY: every test sets the same value before its context exists, and
+    // nothing else in this binary writes the environment. The address refuses
+    // connections; an offer goes out without an ETA then.
+    ROUTES.call_once(|| unsafe {
+        std::env::set_var("ROUTES_API_URL", "http://127.0.0.1:9");
+    });
+    let (tx, _) = tokio::sync::mpsc::channel(10);
+    let (r_tx, _) = tokio::sync::mpsc::channel(10);
+    let (stats_tx, _) = tokio::sync::mpsc::channel(10);
+    let mut config = test_config();
+    configure(&mut config);
+    APIContext::new(config, tx, r_tx, stats_tx).await.expect("test context")
 }
 
 /// A rider profile row, since redemptions FK onto `profile`. No customer row

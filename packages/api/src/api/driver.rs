@@ -1,6 +1,6 @@
 use axum::{
     Extension, Json,
-    extract::Path,
+    extract::{Path, Query},
     http::{HeaderMap, StatusCode},
 };
 use chrono_tz::Africa::Nairobi;
@@ -11,6 +11,7 @@ use std::{str::FromStr, sync::Arc};
 use tracing::{error, info};
 use utils::{Result, gen_strings::ulid_string, round_kes_to_nearest_ten};
 
+use crate::api::driver_standby;
 use crate::online_time::{SessionEnd, track};
 use crate::{
     APIContext,
@@ -76,13 +77,24 @@ pub async fn go_online(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     track::went_online(&ctx, &driver_id).await;
+    // After the session opens: see `queries::standby::save`.
+    driver_standby::went_online(&ctx, &driver_id).await;
 
     Ok(Response::OK(0))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GoOfflineQuery {
+    /// The driver chose Standby rather than Go Offline. Absent from builds
+    /// without Standby, whose only choice is offline.
+    #[serde(default)]
+    standby: bool,
 }
 
 pub async fn go_offline(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(driver_id): Extension<String>,
+    Query(query): Query<GoOfflineQuery>,
 ) -> Result<Response<u32>, StatusCode> {
     info!("Driver {} going offline", driver_id);
     ctx.driver_pool_manager
@@ -90,6 +102,13 @@ pub async fn go_offline(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     track::went_offline(&ctx, &driver_id, SessionEnd::DriverOffline).await;
+    // The driver is offline by now, and trying again is harmless.
+    driver_standby::went_offline(&ctx, &driver_id, query.standby)
+        .await
+        .map_err(|e| {
+            error!("failed to settle Standby for {driver_id}: {e:?}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     Ok(Response::OK(0))
 }

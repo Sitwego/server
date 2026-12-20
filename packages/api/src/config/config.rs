@@ -300,6 +300,11 @@ pub struct Config {
     /// Unset: `ORIGIN`.
     #[serde(default)]
     pub trip_share_base_url: Option<String>,
+    /// Driver Standby (`crate::standby`): drivers may ask to be told when
+    /// riders need one. Off by default; off, its routes answer 404 and every
+    /// shift ends plainly offline. Saved choices are kept.
+    #[serde(default)]
+    pub driver_standby_enabled: bool,
     /// Keeps a confirmed request searching when no driver is available, so a
     /// driver who comes online meanwhile gets it. Off by default: the search
     /// ends as soon as nobody is found.

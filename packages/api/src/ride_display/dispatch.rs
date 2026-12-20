@@ -132,8 +132,9 @@ pub async fn send(
         return Ok(Outcome::NotEligible(reason));
     }
 
+    let token = profile.device_token.unwrap_or_default();
     let builder = NotificationBuilder::new()
-        .token(profile.device_token.unwrap_or_default())
+        .token(token.clone())
         .platform(Platform::Android)
         .data(payload(snapshot))
         .data_only()
@@ -147,7 +148,9 @@ pub async fn send(
         builder.normal_priority()
     };
     let notification = builder.build().map_err(DispatchError::Build)?;
-    ctx.notif.send(notification).await?;
+    let sent = ctx.notif.send(notification).await?;
+    crate::notif::retire_if_gone(&ctx.db, &snapshot.rider_id, &token, &sent)
+        .await;
     Ok(Outcome::Sent)
 }
 

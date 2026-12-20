@@ -3,11 +3,31 @@ pub mod ride_cancel;
 use std::sync::Arc;
 
 use db_store::Database;
-use notif_api::{GorushClient, NotificationBuilder, Platform};
+use notif_api::{GorushClient, GorushResponse, NotificationBuilder, Platform};
 use sea_orm::EntityTrait;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
+use crate::queries::standby::retire_push_token;
 use crate::schemas::profile;
+
+/// Forget `token` if the provider answered that it no longer exists, so that
+/// nothing more is sent to it and the account shows as unreachable.
+pub async fn retire_if_gone(
+    db: &Database,
+    profile_id: &str,
+    token: &str,
+    sent: &GorushResponse,
+) {
+    if !sent.token_is_gone() {
+        return;
+    }
+    match retire_push_token(db, token).await {
+        Ok(_) => info!(tag = "push_token_retired", profile_id),
+        Err(err) => {
+            warn!(?err, profile_id, "failed to retire a dead push token");
+        }
+    }
+}
 
 /// Spawns a background task that fetches the profile by `profile_id`
 ///
@@ -52,18 +72,21 @@ pub fn spawn_notify(
                     _ => Platform::Android,
                 };
 
-                let builder =
-                    NotificationBuilder::new().token(token).platform(platform);
+                let builder = NotificationBuilder::new()
+                    .token(token.clone())
+                    .platform(platform);
 
                 match configure(builder).build() {
-                    Ok(n) => {
-                        if let Err(err) = notif.send(n).await {
-                            error!(
-                                ?err,
-                                profile_id, "failed to send push notification"
-                            );
+                    Ok(n) => match notif.send(n).await {
+                        Ok(sent) => {
+                            retire_if_gone(&db, &profile_id, &token, &sent)
+                                .await;
                         }
-                    }
+                        Err(err) => error!(
+                            ?err,
+                            profile_id, "failed to send push notification"
+                        ),
+                    },
                     Err(err) => {
                         error!(
                             profile_id,

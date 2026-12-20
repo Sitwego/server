@@ -24,6 +24,9 @@ pub struct Model {
     #[sea_orm(default_value = false)]
     pub verified: bool,
     pub device_token: Option<String>,
+    /// Whether the phone last said it may show notifications; `None` when it
+    /// has not said.
+    pub push_permission: Option<bool>,
     pub whatsapp_notification_status: Option<String>,
     pub face_image_id: Option<String>,
     #[sea_orm(default_value = 0)]

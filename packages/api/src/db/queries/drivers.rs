@@ -281,20 +281,16 @@ impl DriverQueries for Database {
         &self,
         driver_id: &str,
     ) -> utils::Result<(), AppError> {
-        self.transaction(move |tx| {
-            let driver_id = driver_id.to_owned();
-            Box::pin(async move {
-                let _ = driver::ActiveModel {
-                    id: Set(driver_id),
-                    is_logged_in: Set(Some(false)),
-                    ..Default::default()
-                }
-                .update(&*tx)
-                .await
-                .map_err(utils::Error::Database)?;
-                Ok(())
-            })
-        })
+        // One row, so it needs no transaction: the SERIALIZABLE one could fail
+        // a logout over unrelated writes.
+        driver::ActiveModel {
+            id: Set(driver_id.to_owned()),
+            is_logged_in: Set(Some(false)),
+            updated_at: Set(time::OffsetDateTime::now_utc()),
+            // Not `Default::default()`, which sets `created_at` as well.
+            ..ActiveModelTrait::default()
+        }
+        .update(self.conn())
         .await
         .map_err(|err| AppError::DatabaseError(err.to_string()))?;
         Ok(())
@@ -709,7 +705,9 @@ impl DriverQueries for Database {
                 let _ = driver::ActiveModel {
                     id: Set(driver_id),
                     has_onboarded: Set(Some(has_onboarded)),
-                    ..Default::default()
+                    updated_at: Set(time::OffsetDateTime::now_utc()),
+                    // Not `Default::default()`, which sets `created_at` as well.
+                    ..ActiveModelTrait::default()
                 }
                 .update(&*tx)
                 .await
@@ -908,7 +906,9 @@ impl DriverQueries for Database {
                 let _ = driver::ActiveModel {
                     id: Set(driver_id),
                     activated: Set(Some(activated)),
-                    ..Default::default()
+                    updated_at: Set(time::OffsetDateTime::now_utc()),
+                    // Not `Default::default()`, which sets `created_at` as well.
+                    ..ActiveModelTrait::default()
                 }
                 .update(&*tx)
                 .await

@@ -15,6 +15,7 @@ pub mod rides;
 pub mod route_deviations;
 pub mod safety;
 pub mod safety_cases;
+pub mod standby_areas;
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -158,6 +159,8 @@ pub fn admin_handlers(ctx: Arc<APIContext>) -> Router {
         .merge(rides::routes())
         // --- ride funnel report ---
         .merge(ride_funnel::routes())
+        // --- driver standby areas ---
+        .merge(standby_areas::routes())
         .layer(middleware::from_fn_with_state(
             ctx.clone(),
             admin_internal_auth,

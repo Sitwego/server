@@ -6,6 +6,7 @@ pub mod customer;
 pub mod docs;
 pub mod driver;
 pub mod driver_safety;
+pub mod driver_standby;
 pub mod nearby_drivers;
 pub mod online_time;
 pub mod payouts;
@@ -452,6 +453,16 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
         .route(
             "/driver/wallet",
             get(wallet::get_wallet).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/standby",
+            get(driver_standby::get)
+                .put(driver_standby::save)
+                .layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/standby/dismiss-intro",
+            post(driver_standby::dismiss_intro).layer(user_layer.clone()),
         )
         .route(
             "/driver/online-session",

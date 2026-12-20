@@ -30,6 +30,7 @@ pub mod safety;
 pub mod safety_cases;
 pub mod safety_metrics;
 pub mod session_revocation;
+pub mod standby;
 pub mod stk_collection;
 pub mod trip_shares;
 pub mod wallet;

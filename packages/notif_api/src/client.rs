@@ -21,6 +21,29 @@ pub struct GorushResponse {
     pub logs: Option<Vec<serde_json::Value>>,
 }
 
+impl GorushResponse {
+    /// FCM said the token no longer exists: the app was uninstalled, or the
+    /// phone has a new one. Only for a notification sent to a single token.
+    ///
+    /// Gorush reports this only in sync mode (`core.sync`); otherwise it
+    /// answers before it has tried, and this is always false. It masks tokens
+    /// in its log, so the entry can't say which token it was.
+    pub fn token_is_gone(&self) -> bool {
+        // FCM's messages for UNREGISTERED and for a malformed token. Others,
+        // such as a sender mismatch or a quota, are not about the token.
+        const GONE: [&str; 2] = [
+            "Requested entity was not found",
+            "not a valid FCM registration token",
+        ];
+        self.logs.iter().flatten().any(|entry| {
+            entry["type"] == "failed-push"
+                && entry["error"]
+                    .as_str()
+                    .is_some_and(|e| GONE.iter().any(|gone| e.contains(gone)))
+        })
+    }
+}
+
 /// Thin async client that forwards notifications to a Gorush instance.
 #[derive(Debug, Clone)]
 pub struct GorushClient {
@@ -230,5 +253,36 @@ mod tests {
         let client = GorushClient::new("http://127.0.0.1:1");
         let err = client.send(sample_notification()).await.unwrap_err();
         assert!(matches!(err, GorushError::Http(_)));
+    }
+
+    #[test]
+    fn only_a_dead_token_counts_as_gone() {
+        let response = |entry: serde_json::Value| GorushResponse {
+            counts: Some(1),
+            success: Some("ok".into()),
+            logs: Some(vec![entry]),
+        };
+        let failed = |error: &str| {
+            response(json!({
+                "type": "failed-push", "platform": "android",
+                "token": "**********", "message": "m", "error": error,
+            }))
+        };
+        assert!(failed("Requested entity was not found.").token_is_gone());
+        assert!(
+            failed(
+                "The registration token is not a valid FCM registration token"
+            )
+            .token_is_gone()
+        );
+        assert!(!failed("SenderId mismatch").token_is_gone());
+        assert!(!failed("").token_is_gone());
+        assert!(!response(json!({ "type": "succeeded-push" })).token_is_gone());
+        let silent = GorushResponse {
+            counts: Some(1),
+            success: Some("ok".into()),
+            logs: None,
+        };
+        assert!(!silent.token_is_gone());
     }
 }

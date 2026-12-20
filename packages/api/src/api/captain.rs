@@ -276,6 +276,14 @@ pub async fn logout_driver(
     )
     .await;
 
+    // Nobody is signed in on that phone any more, so nothing of this driver's
+    // may be sent to it. Signing in registers it again.
+    if let Err(e) =
+        crate::queries::standby::forget_push_token(&ctx.db, &driver_id).await
+    {
+        error!("tag=logout_push_token_failed driver_id={driver_id}: {e:?}");
+    }
+
     // Make logging out mean it. The token is valid for 90 days and carries no
     // server-side state, so before this a "logged out" driver's token kept
     // working for the rest of its life — which matters most on a handset that

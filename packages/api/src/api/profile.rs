@@ -18,6 +18,7 @@ use crate::{
     helper::hash_password,
     queries::profile::{PersonalDetailsUpdate, ProfileQueries},
     queries::referral::ReferralQueries,
+    queries::standby::release_push_token,
     types::ContactData,
 };
 
@@ -30,6 +31,10 @@ pub struct UpdateDeviceInfoRequest {
     /// offered chat (`chat::availability`).
     #[serde(default)]
     pub app_version: Option<String>,
+    /// Whether the phone may show this app's notifications. Optional: older
+    /// builds do not say.
+    #[serde(default)]
+    pub notifications_enabled: Option<bool>,
 }
 
 /// `PUT /api/profile/device-info`
@@ -48,12 +53,17 @@ pub async fn update_device_info(
         .app_version
         .filter(|v| crate::chat::availability::parse_version(v).is_some())
         .map(|v| v.trim().to_string());
+    // Whoever used this phone before must not go on receiving on it.
+    if !body.device_token.trim().is_empty() {
+        release_push_token(&ctx.db, &body.device_token, &profile_id).await?;
+    }
     ctx.db
         .update_device_info(
             &profile_id,
             body.device_type,
             body.device_token,
             app_version,
+            body.notifications_enabled,
         )
         .await
         .map_err(|e| AppError::InternalError(e.to_string()))?;
