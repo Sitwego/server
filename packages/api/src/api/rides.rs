@@ -713,6 +713,7 @@ pub async fn ride_fair_estimation(
         None => None,
     };
 
+    let pickup = from.geo_point;
     let result = estimate_fares(&ctx, from, to, stops).await;
 
     if let Some(search) = &search {
@@ -723,8 +724,10 @@ pub async fn ride_fair_estimation(
             ),
             Err(_) => (SearchOutcome::Error, None),
         };
-        ride_funnel::finish_search(&ctx, &client_id, search, outcome, options)
-            .await;
+        ride_funnel::finish_search(
+            &ctx, &client_id, search, outcome, options, &pickup,
+        )
+        .await;
     }
     result.map(Json)
 }
@@ -1067,6 +1070,7 @@ pub async fn send_ride_request(
         response_rx,
         request,
         ride_search_result: ride,
+        supply_wait: ctx.config.dispatch_supply_wait(),
     };
 
     // Enqueue the dispatch job for processing

@@ -52,6 +52,24 @@ permission `reports.funnel.read`, on the page `/reports/funnel`.
   `search_id`. Older builds aren't counted as searches. Their bookings appear
   only as `unattributed_booking_attempts`.
 
+## Where riders find no vehicles
+
+A search whose outcome is `no_availability` keeps its pickup rounded to two
+decimals (about 1 km) in `unserved_lat` / `unserved_lon`; every other search
+has neither. The estimate prices only categories with a driver within 4 km, so
+these riders never got as far as booking. Recorded from migration
+`202612201200000` on. Busiest areas over the last 14 days:
+
+```sql
+SELECT unserved_lat, unserved_lon, COUNT(*) AS searches,
+       COUNT(DISTINCT rider_id) AS riders
+FROM ride_searches
+WHERE unserved_lat IS NOT NULL AND created_at >= NOW() - INTERVAL '14 days'
+GROUP BY 1, 2 ORDER BY searches DESC LIMIT 20;
+```
+
+The vehicle the rider wanted is not known: they were shown none to choose from.
+
 ## Verify for one rider
 
 1. In the app, confirm a trip, wait for the options, and book.

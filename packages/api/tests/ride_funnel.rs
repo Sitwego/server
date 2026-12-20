@@ -11,13 +11,18 @@ use api::online_time::{local_date, local_midnight};
 use api::queries::ride::RideQueries;
 use api::queries::ride_funnel::{RideFunnelQueries, SearchRecorded};
 use api::ride_funnel::report::{FunnelQuery, FunnelReport, funnel_report};
-use api::ride_funnel::{AttemptEnd, SearchOutcome};
+use api::ride_funnel::{AttemptEnd, PickupArea, SearchOutcome};
 use api::types::RideId;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use common::{connect, seed_driver, seed_ride, seed_ride_request, seed_rider};
 use db_store::Database;
 use sea_orm::{ConnectionTrait, DbBackend, Statement, Value};
 use utils::gen_strings::ulid_string;
+
+const LUSIGETI: PickupArea = PickupArea {
+    lat: -1.28,
+    lon: 36.6,
+};
 
 fn new_search_id() -> String {
     format!("srch-{}", ulid_string())
@@ -61,6 +66,7 @@ async fn searched(db: &Database, rider: &str, options: i32) -> String {
         rider,
         SearchOutcome::of_estimates(options as usize),
         Some(options),
+        (options == 0).then_some(LUSIGETI),
     )
     .await
     .unwrap();
@@ -270,18 +276,26 @@ async fn no_availability_is_a_search_and_only_ranks_up() {
     let empty = searched(&db, &rider, 0).await;
 
     // A later failure does not hide that the search worked.
-    db.finish_search(&empty, &rider, SearchOutcome::Error, None).await.unwrap();
+    db.finish_search(&empty, &rider, SearchOutcome::Error, None, None)
+        .await
+        .unwrap();
 
     // A failed search whose retry found options counts as options.
     let retried = new_search_id();
     db.record_search(&retried, &rider).await.unwrap();
-    db.finish_search(&retried, &rider, SearchOutcome::Error, None)
+    db.finish_search(&retried, &rider, SearchOutcome::Error, None, None)
         .await
         .unwrap();
     db.record_search(&retried, &rider).await.unwrap();
-    db.finish_search(&retried, &rider, SearchOutcome::OptionsReturned, Some(2))
-        .await
-        .unwrap();
+    db.finish_search(
+        &retried,
+        &rider,
+        SearchOutcome::OptionsReturned,
+        Some(2),
+        None,
+    )
+    .await
+    .unwrap();
 
     // Counted at the first call; never reported back (handler died).
     let lost = new_search_id();
@@ -613,4 +627,42 @@ async fn a_booking_whose_dispatch_never_started_is_forgotten() {
     assert_eq!(attempt.search_id.as_deref(), Some(search.as_str()));
     db.discard_booking_attempt(attempt.id).await.unwrap();
     assert_eq!(today_report(&db, &rider).await.stages.requested, 0);
+}
+
+#[tokio::test]
+async fn only_a_search_that_showed_no_vehicles_keeps_its_area() {
+    let db = connect().await;
+    let rider = seed_rider(&db).await;
+    let area = async |id: &str| -> Option<String> {
+        db.conn()
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT unserved_lat || ',' || unserved_lon AS area \
+                 FROM ride_searches WHERE id = $1",
+                vec![id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "area")
+            .unwrap()
+    };
+
+    let served = searched(&db, &rider, 3).await;
+    assert_eq!(area(&served).await, None);
+
+    let unserved = searched(&db, &rider, 0).await;
+    assert_eq!(area(&unserved).await.as_deref(), Some("-1.28,36.60"));
+
+    // The rider's retry found a vehicle, so the area wasn't unserved after all.
+    db.finish_search(
+        &unserved,
+        &rider,
+        SearchOutcome::OptionsReturned,
+        Some(1),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(area(&unserved).await, None);
 }

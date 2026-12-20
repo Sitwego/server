@@ -221,6 +221,9 @@ pub struct DispatchJob {
     pub request: RequestDriver,
     pub ride_search_result: crate::dispatch::state_machine::RideSearchResult,
     pub response_rx: broadcast::Receiver<DispatchEvent>,
+    /// How long after dispatch starts an unserved request keeps looking for
+    /// drivers who come online. Zero gives up as soon as nobody is found.
+    pub supply_wait: Duration,
 }
 
 impl DispatcherQueue {
@@ -284,6 +287,7 @@ impl DispatcherQueue {
                             job.response_rx,
                             20,
                             300,
+                            job.supply_wait,
                             pick_up_location,
                             vc,
                             ctx,
