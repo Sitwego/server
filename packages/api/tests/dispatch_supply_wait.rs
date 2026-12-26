@@ -1,41 +1,31 @@
 //! A confirmed request with no driver online, through the real dispatch
-//! worker. Needs a migrated Postgres (`TEST_DATABASE_URL`) and a Redis
-//! (`TEST_REDIS_PORT`).
-//!
-//! The tests share one Redis, where a driver's ping outlives its test, so each
-//! picks a random spot: two landing within dispatch's 20 km are very unlikely.
+//! worker (`common/dispatch.rs`).
 
 mod common;
+#[path = "common/dispatch.rs"]
+mod dispatch;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use api::APIContext;
-use api::api::ride_request::{
-    DispatchJob, RequestDriver, RequestRideData, RiderDataInfo,
+use api::dispatch::state_machine::{AcceptOutcome, AcceptReply, DispatchEvent};
+use api::promotions::eligibility::RideContext;
+use api::queries::promotions::{
+    PromotionQueries, ReservationOutcome, ReservationRequest,
 };
-use api::cache::keys::{notification_key, on_driver_location_key};
-use api::cache::read_writer::drain_driver_locations;
-use api::dispatch::state_machine::{
-    AcceptOutcome, AcceptReply, DispatchEvent, DriverResponse,
-};
-use api::helper::create_bucket_key;
-use api::queries::driver_stats::DriverStatsQueries;
-use api::queries::ride_funnel::RideFunnelQueries;
+use api::schemas::promotions::PromotionChannel;
 use api::standby::alerts::AlertMode;
-use api::types::{DriverLocationMap, TimeStamp, VehicleCategory};
-use chrono::Utc;
 use common::{
-    run, seed_driver, seed_rider, seed_standby_area, seed_standby_driver,
+    PromotionSpec, run, seed_promotion, seed_standby_area, seed_standby_driver,
     test_config, test_context,
 };
-use fred::interfaces::StreamsInterface;
-use fred::types::geo::{GeoPosition, GeoValue};
-use redis_store::r_types::{GeoPoint, Latitude, Longitude, Radius};
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use dispatch::{
+    accept, boda_goes_online, offered, offers_sent, request_boda, respond,
+    search_ends, searching, somewhere, text,
+};
 use tokio::sync::OnceCell;
 use tokio::time::{Instant, sleep};
-use utils::gen_strings::{cal_hash, ulid_string};
 
 /// How long a driver takes to notice, open the app and go online. Longer than
 /// the 2s dispatch waits before its first pass.
@@ -58,209 +48,6 @@ async fn context() -> Arc<APIContext> {
         })
         .await
         .clone()
-}
-
-fn point(lat: f64, lon: f64) -> GeoPoint {
-    GeoPoint {
-        lat: Latitude(lat),
-        lon: Longitude(lon),
-    }
-}
-
-fn somewhere() -> GeoPoint {
-    let h = cal_hash(&ulid_string()) as u64;
-    point(
-        (h % 12_000) as f64 / 100.0 - 60.0,
-        (h / 12_000 % 34_000) as f64 / 100.0 - 170.0,
-    )
-}
-
-fn place(geo_point: GeoPoint) -> RequestRideData {
-    RequestRideData {
-        geo_point,
-        street: None,
-        city: None,
-        road: None,
-        country: None,
-        building: None,
-        floor: None,
-        door: None,
-        area_code: None,
-        ward: None,
-        place_id: None,
-        instructions: None,
-        extras: None,
-    }
-}
-
-/// A confirmed Boda request handed to dispatch the way `/send-ride-request`
-/// does, waiting `supply_wait` for a driver. Returns the ride id.
-async fn request_boda(
-    ctx: &Arc<APIContext>,
-    pickup: GeoPoint,
-    supply_wait: Duration,
-) -> String {
-    let rider = seed_rider(&ctx.db).await;
-    let ride_id = ulid_string();
-    let dropoff = point(pickup.lat.0 + 0.03, pickup.lon.0);
-    let response_rx = ctx
-        .dispatch_api_manager
-        .register_ride_request(ride_id.clone(), rider.clone())
-        .expect("register");
-    ctx.db
-        .record_booking_attempt(&ride_id, &rider, None, Some("Bike"))
-        .await
-        .expect("record attempt");
-    ctx.dispatcher_queue
-        .enqueue_dispatch(DispatchJob {
-            request_id: ride_id.clone(),
-            rider_id: rider.clone(),
-            request: RequestDriver {
-                from: place(pickup),
-                to: place(dropoff),
-                stops: Vec::new(),
-                fare: 150,
-                dx: 3.3,
-                duration: 10,
-                vehicle_type: Some(vec![VehicleCategory::Bike]),
-                radius: Radius(2000.0),
-                rider_profile: RiderDataInfo {
-                    id: rider,
-                    first_name: "Test".into(),
-                    last_name: "Rider".into(),
-                    rating: None,
-                    total_rating_score: None,
-                    email: String::new(),
-                    phone_number: String::new(),
-                    mobile_country_code: None,
-                },
-                promotion: None,
-            },
-            ride_search_result: Some((vec![], 3.3, 600, pickup, dropoff)),
-            response_rx,
-            supply_wait,
-        })
-        .await
-        .expect("enqueue");
-    ride_id
-}
-
-/// A Boda driver goes online about 300 m from the pickup: in the pool, with
-/// one location ping stored.
-async fn boda_goes_online(ctx: &Arc<APIContext>, pickup: GeoPoint) -> String {
-    let driver = seed_driver(&ctx.db).await;
-    ctx.db.create_driver_stats_tx(driver.clone()).await.expect("stats");
-    // Dispatch can't offer a ride to a driver with no photo.
-    ctx.db
-        .conn()
-        .execute(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE driver SET photo_id = 'photo' WHERE id = $1",
-            vec![driver.clone().into()],
-        ))
-        .await
-        .expect("photo");
-    ctx.driver_pool_manager.add_driver(&driver, 5.0).await.expect("add driver");
-    let key = on_driver_location_key(
-        &create_bucket_key(30, TimeStamp(Utc::now())),
-        &VehicleCategory::Bike,
-    );
-    let pings = DriverLocationMap::default();
-    pings.insert(
-        key,
-        vec![GeoValue {
-            member: driver.clone().into(),
-            coordinates: GeoPosition {
-                latitude: pickup.lat.0 + 0.0027,
-                longitude: pickup.lon.0,
-            },
-        }],
-    );
-    drain_driver_locations(&ctx.redis, &pings, &120).await.expect("ping");
-    driver
-}
-
-fn searching(ctx: &APIContext, ride_id: &str) -> bool {
-    ctx.dispatch_api_manager.rider_of(ride_id).is_some()
-}
-
-/// Wait until the search is over, or `within` passes. Returns whether it ended.
-async fn search_ends(
-    ctx: &APIContext,
-    ride_id: &str,
-    within: Duration,
-) -> bool {
-    let until = Instant::now() + within;
-    while Instant::now() < until {
-        if !searching(ctx, ride_id) {
-            return true;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    false
-}
-
-/// Ride offers sent to this driver's phone.
-async fn offers_sent(ctx: &APIContext, driver: &str) -> u64 {
-    let key = notification_key(driver, (cal_hash(driver) % 128) as u64);
-    ctx.redis.pool.xlen(key).await.expect("xlen")
-}
-
-async fn offered(ctx: &APIContext, driver: &str, within: Duration) -> bool {
-    let until = Instant::now() + within;
-    while Instant::now() < until {
-        if offers_sent(ctx, driver).await > 0 {
-            return true;
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-    false
-}
-
-async fn accept(
-    ctx: &APIContext,
-    ride_id: &str,
-    driver: &str,
-) -> AcceptOutcome {
-    let (reply, answer) = AcceptReply::channel();
-    respond(ctx, ride_id, driver, true, reply);
-    tokio::time::timeout(Duration::from_secs(10), answer)
-        .await
-        .expect("dispatch answers the accept")
-        .expect("dispatch keeps the reply")
-}
-
-fn respond(
-    ctx: &APIContext,
-    ride_id: &str,
-    driver: &str,
-    accepted: bool,
-    reply: AcceptReply,
-) {
-    ctx.dispatch_api_manager
-        .send_driver_response(
-            ride_id,
-            DispatchEvent::DriverResponse(DriverResponse {
-                driver_id: driver.to_string(),
-                accepted,
-                response_time_ms: 0,
-                reply,
-            }),
-        )
-        .expect("the search is still running");
-}
-
-async fn text(ctx: &APIContext, sql: &str, id: &str) -> Option<String> {
-    ctx.db
-        .conn()
-        .query_one(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            vec![id.into()],
-        ))
-        .await
-        .expect(sql)
-        .and_then(|row| row.try_get::<Option<String>>("", "v").expect(sql))
 }
 
 /// The pilot. A rider requests a Boda, nobody is online, and a driver who
@@ -341,6 +128,53 @@ fn the_wait_ends_when_nobody_comes_online() {
             text(&ctx, ATTEMPT_END, &ride_id).await.as_deref(),
             Some("no_acceptance:no_drivers")
         );
+    })
+}
+
+/// The request stays `New`, which the promotion reaper never frees, so the
+/// end of the search has to.
+#[test]
+fn a_request_nobody_takes_frees_its_promotion() {
+    run(async {
+        let ctx = context().await;
+        let ride_id =
+            request_boda(&ctx, somewhere(), Duration::from_secs(4)).await;
+        let rider = ctx.dispatch_api_manager.rider_of(&ride_id).expect("rider");
+        let promotion_id =
+            seed_promotion(&ctx.db, PromotionSpec::default()).await;
+        let held = ctx
+            .db
+            .reserve_promotion(ReservationRequest {
+                promotion_id,
+                rider_id: rider,
+                ride_id: ride_id.clone(),
+                ride: RideContext {
+                    ride_type: "Bike".to_string(),
+                    estimated_fare: 150,
+                    channel: PromotionChannel::SitwegoApp,
+                    geo_ok: true,
+                },
+                pickup: (-1.26, 36.59),
+                phone_hash: None,
+                device_id: None,
+            })
+            .await
+            .expect("reserve");
+        assert!(matches!(held, ReservationOutcome::Reserved(_)));
+
+        assert!(search_ends(&ctx, &ride_id, Duration::from_secs(15)).await);
+        let freed = "SELECT state::text || ':' || \
+                     coalesce(release_reason::text, '') AS v \
+                     FROM promotion_redemptions WHERE ride_id = $1";
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut state = text(&ctx, freed, &ride_id).await;
+        while state.as_deref() != Some("released:no_driver_found")
+            && Instant::now() < until
+        {
+            sleep(Duration::from_millis(100)).await;
+            state = text(&ctx, freed, &ride_id).await;
+        }
+        assert_eq!(state.as_deref(), Some("released:no_driver_found"));
     })
 }
 

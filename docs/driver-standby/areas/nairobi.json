@@ -1,0 +1,30 @@
+{
+  "about": "Standby areas for the Nairobi region, agreed 2026-12-25: single wards around Kikuyu, whole constituencies grouped into zones elsewhere. Every shape is trimmed to reach_km from centre.",
+  "centre": [-1.2864, 36.8172],
+  "reach_km": 40,
+  "areas": [
+    {"name": "Kikuyu", "wards": ["KMB104"]},
+    {"name": "Kinoo", "wards": ["KMB105"]},
+    {"name": "Karai", "wards": ["KMB101"]},
+    {"name": "Nachu", "wards": ["KMB102"]},
+    {"name": "Sigona", "wards": ["KMB103"]},
+    {"name": "Gitaru", "wards": ["KMB091"]},
+    {"name": "Muguga", "wards": ["KMB092"]},
+    {"name": "Nyadhuna", "wards": ["KMB093"]},
+    {"name": "Kabete", "wards": ["KMB094"]},
+    {"name": "Uthiru", "wards": ["KMB095"]},
+    {"name": "Limuru", "constituencies": [["Kiambu", "Limuru"]]},
+    {"name": "Kiambu–Kiambaa", "constituencies": [["Kiambu", "Kiambaa"], ["Kiambu", "Kiambu"]]},
+    {"name": "Githunguri", "constituencies": [["Kiambu", "Githunguri"]]},
+    {"name": "Ruiru", "constituencies": [["Kiambu", "Ruiru"]]},
+    {"name": "Juja", "constituencies": [["Kiambu", "Juja"]]},
+    {"name": "Nairobi West", "constituencies": [["Nairobi City", "Westlands"], ["Nairobi City", "Dagoretti North"], ["Nairobi City", "Dagoretti South"]]},
+    {"name": "Langata–Kibra", "constituencies": [["Nairobi City", "Langata"], ["Nairobi City", "Kibra"]]},
+    {"name": "Nairobi Central", "constituencies": [["Nairobi City", "Starehe"], ["Nairobi City", "Kamukunji"], ["Nairobi City", "Makadara"], ["Nairobi City", "Mathare"]]},
+    {"name": "Roysambu–Ruaraka", "constituencies": [["Nairobi City", "Roysambu"], ["Nairobi City", "Ruaraka"]]},
+    {"name": "Kasarani", "constituencies": [["Nairobi City", "Kasarani"]]},
+    {"name": "Embakasi", "constituencies": [["Nairobi City", "Embakasi Central"], ["Nairobi City", "Embakasi East"], ["Nairobi City", "Embakasi North"], ["Nairobi City", "Embakasi South"], ["Nairobi City", "Embakasi West"]]},
+    {"name": "Ngong–Kajiado North", "constituencies": [["Kajiado", "Kajiado North"]]},
+    {"name": "Athi River–Syokimau", "constituencies": [["Machakos", "Mavoko"]]}
+  ]
+}

@@ -465,6 +465,18 @@ pub fn handlers(ctx: Arc<APIContext>) -> Router {
             post(driver_standby::dismiss_intro).layer(user_layer.clone()),
         )
         .route(
+            "/driver/standby/categories",
+            put(driver_standby::report_categories).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/standby/alerts/{alert_id}",
+            get(driver_standby::alert).layer(user_layer.clone()),
+        )
+        .route(
+            "/driver/standby/alerts/{alert_id}/open",
+            post(driver_standby::open_alert).layer(user_layer.clone()),
+        )
+        .route(
             "/driver/online-session",
             get(online_time::get_online_session).layer(user_layer.clone()),
         )

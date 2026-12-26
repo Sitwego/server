@@ -43,9 +43,13 @@ use crate::{
     promotions::DriverFareSplit,
     queries::{
         driver_stats::DriverStatsQueries, drivers::DriverQueries,
-        get_fair_estimates::GetFairEstimates, ride::RideQueries,
+        get_fair_estimates::GetFairEstimates, promotions::PromotionQueries,
+        ride::RideQueries,
     },
-    schemas::{driver_stats, location, profile, ride_request},
+    schemas::{
+        driver_stats, location, profile, promotion_redemptions::ReleaseReason,
+        ride_request,
+    },
     standby::alerts::{self, Limits, Shortage, ShortageClock},
     types::{
         DriverId, NearbyDriverWithStat, RideId, TimeStamp, VehicleCategory,
@@ -123,6 +127,24 @@ impl DispatchResult {
                 | Self::MaxAttemptsReached
                 | Self::DeadlineExceeded
         )
+    }
+}
+
+/// Frees the promotion a request held once dispatch gives up on it. The
+/// request stays `New`, which the promotion reaper never frees, so without
+/// this the hold outlives the search for good, counting against the rider's
+/// use of the promotion and its budget.
+async fn release_promotion(ctx: &APIContext, request_id: &str) {
+    if let Err(err) = ctx
+        .db
+        .release_redemption(request_id, ReleaseReason::NoDriverFound)
+        .await
+    {
+        error!(
+            request_id = %request_id,
+            error = ?err,
+            "Failed to release the promotion of a request nobody took"
+        );
     }
 }
 
@@ -438,6 +460,7 @@ impl DispatchStateMachine {
         let Some(limits) = Limits::from_config(&self.api_ctx.config) else {
             return;
         };
+        self.shortage.unmet.set(true);
         let Some((batch, began_at)) =
             self.shortage.due(Instant::now(), limits.second_batch_after)
         else {
@@ -455,6 +478,7 @@ impl DispatchStateMachine {
             time_left: self
                 .supply_deadline
                 .saturating_duration_since(Instant::now()),
+            unmet: self.shortage.unmet.clone(),
         };
         alerts::spawn(self.api_ctx.clone(), shortage, limits);
     }
@@ -539,13 +563,25 @@ impl DispatchStateMachine {
             nearby_drivers.iter().map(|d| d.driver_id.clone()).collect();
         let max_radii =
             get_drivers_max_radii(&self.mgr.redis, &driver_ids_typed).await;
-        nearby_drivers.retain(|d| {
+        let within = |d: &DriverCurrentLocationInfo| {
             let limit_m = max_radii
                 .get(&d.driver_id.0)
                 .map(|&km| km * 1_000.0)
                 .unwrap_or(DEFAULT_DRIVER_RADIUS_M);
             d.distance <= limit_m
-        });
+        };
+        // Standby drivers alerted for this request come from the area they
+        // chose, however far that is from where they happen to be.
+        let beyond: Vec<String> = nearby_drivers
+            .iter()
+            .filter(|d| !within(d))
+            .map(|d| d.driver_id.0.clone())
+            .collect();
+        let alerted =
+            alerts::alerted_drivers(&self.api_ctx, &self.request_id, &beyond)
+                .await;
+        nearby_drivers
+            .retain(|d| within(d) || alerted.contains(&d.driver_id.0));
         if nearby_drivers.is_empty() {
             warn!(
                 request_id = %self.request_id,
@@ -878,6 +914,10 @@ impl DispatchStateMachine {
                 "Offer withdrawn before it was sent".to_string(),
             ));
         }
+
+        // Nothing more to alert Standby drivers about unless this falls through.
+        self.shortage.unmet.set(false);
+        alerts::note_offer(&self.api_ctx, &self.request_id, &result.driver_id);
 
         // Push notification to Redis stream
         let notif_key =
@@ -1608,6 +1648,7 @@ impl DispatchStateMachine {
             .await;
         if result.search_failed() {
             publish_search_ended(&api_ctx, &request_id, &result).await;
+            release_promotion(&api_ctx, &request_id).await;
         }
         result
     }

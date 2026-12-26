@@ -34,7 +34,9 @@ use utils::{
 };
 
 use crate::online_time::{Activity, RideOutcome, track};
+use crate::queries::standby_alerts::alertable_categories;
 use crate::ride_funnel::{self, SearchOutcome};
+use crate::standby::alerts::Limits;
 use crate::{
     APIContext,
     api::ride_request::{self, RequestDriver, RequestRideData, RiderDataInfo},
@@ -679,6 +681,10 @@ pub struct RideReq {
     /// the ride funnel; older builds omit it. See `crate::ride_funnel`.
     #[serde(default)]
     search_id: Option<String>,
+    /// The app can explain a category that only drivers on Standby could take
+    /// (`standby_only` in the answer). Without it none are offered.
+    #[serde(default)]
+    accepts_standby: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct FairEstimateResponse {
@@ -687,6 +693,11 @@ pub struct FairEstimateResponse {
     search_req_id: String,
     duration: (u64, &'static str),
     estimates: Vec<FareEstimate>,
+    /// Categories in `estimates` with no driver online nearby. Drivers on
+    /// Standby are alerted if the rider books one, which takes longer and may
+    /// find nobody.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    standby_only: Vec<VehicleCategory>,
 }
 
 pub async fn ride_fair_estimation(
@@ -699,6 +710,7 @@ pub async fn ride_fair_estimation(
         to,
         stops,
         search_id,
+        accepts_standby,
     } = body;
     let stops = validate_stops(stops)?;
 
@@ -714,14 +726,16 @@ pub async fn ride_fair_estimation(
     };
 
     let pickup = from.geo_point;
-    let result = estimate_fares(&ctx, from, to, stops).await;
+    let result = estimate_fares(&ctx, from, to, stops, accepts_standby).await;
 
     if let Some(search) = &search {
         let (outcome, options) = match &result {
-            Ok(resp) => (
-                SearchOutcome::of_estimates(resp.estimates.len()),
-                Some(resp.estimates.len()),
-            ),
+            // What nobody online could take still counts as unserved.
+            Ok(resp) => {
+                let served = resp.estimates.len()
+                    - resp.standby_only.len().min(resp.estimates.len());
+                (SearchOutcome::of_estimates(served), Some(served))
+            }
             Err(_) => (SearchOutcome::Error, None),
         };
         ride_funnel::finish_search(
@@ -737,6 +751,7 @@ async fn estimate_fares(
     from: RequestRideData,
     to: RequestRideData,
     stops: Vec<RequestRideData>,
+    accepts_standby: bool,
 ) -> Result<FairEstimateResponse, AppError> {
     #[cfg(feature = "reqwest-middleware")]
     let (line_str, dx, dr) = {
@@ -786,6 +801,12 @@ async fn estimate_fares(
     .into_iter()
     .map(|driver| driver.vehicle_category)
     .collect::<Vec<VehicleCategory>>();
+    let standby_only = if accepts_standby {
+        standby_only_categories(ctx, from.geo_point, &vc).await
+    } else {
+        Vec::new()
+    };
+    let vc = [vc, standby_only.clone()].concat();
 
     let search_req_id = gen_strings::ulid_string();
     ctx.redis
@@ -807,7 +828,7 @@ async fn estimate_fares(
         tracing::info!("Vehicle categories found: {:?}", vc);
     });
 
-    let fair_estimate = ctx
+    let mut fair_estimate = ctx
         .db
         .get_fair_estimate(
             &vc,
@@ -824,13 +845,54 @@ async fn estimate_fares(
             ))
         })?;
 
+    // The app preselects the first.
+    fair_estimate.sort_by_key(|e| {
+        standby_only.iter().any(|c| c.to_string() == e.category)
+    });
+
     Ok(FairEstimateResponse {
         line_str,
         distance: dx,
         search_req_id,
         duration: convert_seconds(dr),
         estimates: fair_estimate,
+        standby_only,
     })
+}
+
+/// Categories nobody online can take, but that drivers on Standby around the
+/// pickup could be alerted for now. A failure only means they aren't offered.
+async fn standby_only_categories(
+    ctx: &APIContext,
+    pickup: GeoPoint,
+    online: &[VehicleCategory],
+) -> Vec<VehicleCategory> {
+    let config = &ctx.config;
+    if !config.driver_standby_booking_enabled
+        || config.dispatch_supply_wait().is_zero()
+    {
+        return Vec::new();
+    }
+    let Some(limits) = Limits::from_config(config) else {
+        return Vec::new();
+    };
+    match alertable_categories(
+        &ctx.db,
+        pickup.lat.0,
+        pickup.lon.0,
+        &limits,
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(found) => {
+            found.into_iter().filter(|c| !online.contains(c)).collect()
+        }
+        Err(err) => {
+            tracing::error!(tag = "standby_only_estimate", error = ?err);
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]

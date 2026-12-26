@@ -95,8 +95,12 @@ pub async fn go_offline(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(driver_id): Extension<String>,
     Query(query): Query<GoOfflineQuery>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response<u32>, StatusCode> {
     info!("Driver {} going offline", driver_id);
+    if ctx.config.driver_standby_enabled {
+        driver_standby::record_accepted(&ctx, &driver_id, &headers).await;
+    }
     ctx.driver_pool_manager
         .remove_driver(&driver_id)
         .await

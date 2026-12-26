@@ -13,7 +13,9 @@ use api::queries::ride_funnel::RideFunnelQueries;
 use api::queries::standby::{self, AreaInput};
 use api::queries::standby_alerts as store;
 use api::standby::OffReason;
-use api::standby::alerts::{Check, Limits, Shortage};
+use api::standby::alerts::{
+    AlertMode, Check, Limits, SendResult, Shortage, Unmet,
+};
 use api::types::VehicleCategory;
 use chrono::{DateTime, TimeDelta, Utc};
 use common::{
@@ -25,6 +27,7 @@ use utils::gen_strings::{cal_hash, ulid_string};
 
 fn limits() -> Limits {
     Limits {
+        mode: AlertMode::DryRun,
         batch_size: 2,
         second_batch_after: Duration::from_secs(15),
         min_time_left: Duration::from_secs(20),
@@ -78,6 +81,7 @@ async fn shortage_by(
         batch: 1,
         began_at: now,
         time_left: Duration::from_secs(110),
+        unmet: Unmet::default(),
     }
 }
 
@@ -86,7 +90,7 @@ async fn check(db: &Database, s: &Shortage, now: DateTime<Utc>) -> Check {
 }
 
 fn drivers(check: &Check) -> HashSet<String> {
-    check.chosen.iter().map(|(d, _)| d.clone()).collect()
+    check.chosen.iter().map(|c| c.driver_id.clone()).collect()
 }
 
 async fn drivers_at(
@@ -197,6 +201,56 @@ async fn only_the_areas_around_the_pickup_count() {
     assert_eq!(check(&db, &s, now).await.outcome, "outside_areas");
 }
 
+/// A ward or zone loaded as a shape covers what the shape covers, whatever
+/// its summary circle says, and saving it leaves that circle alone.
+#[tokio::test]
+async fn a_shaped_area_covers_its_shape_not_its_circle() {
+    let db = connect().await;
+    let spot = somewhere();
+    let (area, _) = drivers_at(&db, spot, 1).await;
+    let now = at("2026-12-25T09:00");
+
+    // A square from just south-west of the spot to 0.05 degrees (5.5 km)
+    // north-east: it leaves out part of the 3 km circle and reaches past it.
+    let (s0, w0, n1, e1) =
+        (spot.0 - 0.005, spot.1 - 0.005, spot.0 + 0.05, spot.1 + 0.05);
+    let square = format!(
+        "MULTIPOLYGON((({w0} {s0},{e1} {s0},{e1} {n1},{w0} {n1},{w0} {s0})))"
+    );
+    exec(
+        &db,
+        "UPDATE standby_areas SET shape = ST_GeomFromText($2, 4326) \
+         WHERE id = $1",
+        vec![area.as_str().into(), square.into()],
+    )
+    .await;
+
+    let in_circle_only = (spot.0 - 0.015, spot.1 - 0.015);
+    let s = shortage(&db, in_circle_only, now).await;
+    assert_eq!(check(&db, &s, now).await.outcome, "outside_areas");
+    let in_shape_only = (spot.0 + 0.045, spot.1 + 0.045);
+    let s = shortage(&db, in_shape_only, now).await;
+    assert_eq!(check(&db, &s, now).await.outcome, "alerted");
+
+    let moved = AreaInput {
+        name: format!("Renamed {}", ulid_string()),
+        lat: spot.0 + 1.0,
+        lon: spot.1 + 1.0,
+        radius_m: 200,
+        active: true,
+    };
+    standby::save_area(&db, Some(&area), &moved).await.unwrap();
+    let row = standby::areas(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == area)
+        .unwrap();
+    assert!(row.shaped);
+    assert_eq!(row.name, moved.name);
+    assert_eq!((row.lat, row.lon, row.radius_m), (spot.0, spot.1, 3_000));
+}
+
 #[tokio::test]
 async fn the_cooldown_and_the_daily_limit_follow_nairobi() {
     let db = connect().await;
@@ -279,6 +333,182 @@ async fn a_request_about_to_end_or_booked_again_alerts_nobody() {
     let later = now + TimeDelta::minutes(11);
     let again = shortage_by(&db, &first.rider_id, spot, later).await;
     assert_eq!(check(&db, &again, later).await.outcome, "alerted");
+}
+
+fn live() -> Limits {
+    Limits {
+        mode: AlertMode::Live,
+        ..limits()
+    }
+}
+
+#[tokio::test]
+async fn an_alert_that_never_went_out_uses_nothing_up() {
+    let db = connect().await;
+    let spot = somewhere();
+    drivers_at(&db, spot, 1).await;
+    let now = at("2026-12-21T09:00");
+    let mut outcomes = Vec::new();
+    for result in [
+        SendResult::Failed("provider_unreachable"),
+        SendResult::Withdrawn("search_over"),
+        SendResult::Unknown,
+        SendResult::Accepted,
+    ] {
+        let s = shortage(&db, spot, now).await;
+        let check = store::check(&db, &s, &live(), now).await.unwrap();
+        outcomes.push(check.outcome);
+        if let Some(chosen) = check.chosen.first() {
+            store::finish_send(&db, &chosen.alert_id, result).await.unwrap();
+        }
+    }
+    // The third may have gone out, so the driver is cooling down after it.
+    assert_eq!(
+        outcomes,
+        ["alerted", "alerted", "alerted", "nobody_eligible"]
+    );
+    // A dry run looks at its own limits only.
+    let s = shortage(&db, spot, now).await;
+    assert_eq!(check(&db, &s, now).await.outcome, "alerted");
+}
+
+#[tokio::test]
+async fn dispatch_knows_who_was_alerted_for_a_request() {
+    let db = connect().await;
+    let spot = somewhere();
+    let (_, ids) = drivers_at(&db, spot, 4).await;
+    let now = at("2026-12-21T09:00");
+    let live_one = shortage(&db, spot, now).await;
+    let alerted =
+        drivers(&store::check(&db, &live_one, &live(), now).await.unwrap());
+    assert_eq!(alerted.len(), 2);
+    // A dry run alerts nobody.
+    let dry_one = shortage(&db, spot, now).await;
+    assert_eq!(drivers(&check(&db, &dry_one, now).await).len(), 2);
+
+    let mut asked = ids.clone();
+    asked.push(ulid_string());
+    let found = |request: String| {
+        let (db, asked) = (&db, &asked);
+        async move { store::alerted_for(db, &request, asked).await.unwrap() }
+    };
+    assert_eq!(found(live_one.request_id.clone()).await, alerted);
+    assert!(found(dry_one.request_id.clone()).await.is_empty());
+    assert!(found(ulid_string()).await.is_empty());
+    // Only the drivers asked about.
+    let others: Vec<String> =
+        ids.iter().filter(|id| !alerted.contains(*id)).cloned().collect();
+    assert!(
+        store::alerted_for(&db, &live_one.request_id, &others)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_chosen_driver_is_looked_at_again_before_sending() {
+    let db = connect().await;
+    let spot = somewhere();
+    let (_, ids) = drivers_at(&db, spot, 5).await;
+    let now = at("2026-12-21T09:00");
+    let s = shortage(&db, spot, now).await;
+    let recheck = async |id: &str, now| {
+        store::recheck(&db, &s, id, now).await.unwrap().map(|t| t.token)
+    };
+    assert_eq!(recheck(&ids[0], now).await, Ok(format!("token-{}", ids[0])));
+
+    // A new token is the one used.
+    let sql = "UPDATE profile SET device_token = 'new-' || id WHERE id = $1";
+    exec(&db, sql, vec![ids[0].as_str().into()]).await;
+    assert_eq!(recheck(&ids[0], now).await, Ok(format!("new-{}", ids[0])));
+
+    standby::turn_off_for_shift(&db, &ids[1], OffReason::WentOffline)
+        .await
+        .unwrap();
+    assert_eq!(recheck(&ids[1], now).await, Err("opted_out"));
+    db.tracking_go_online(&ids[2], At::observed(Utc::now())).await.unwrap();
+    assert_eq!(recheck(&ids[2], now).await, Err("online"));
+    standby::forget_push_token(&db, &ids[3]).await.unwrap();
+    assert_eq!(recheck(&ids[3], now).await, Err("unreachable"));
+    let sql = "UPDATE driver SET activated = FALSE WHERE id = $1";
+    exec(&db, sql, vec![ids[4].as_str().into()]).await;
+    assert_eq!(recheck(&ids[4], now).await, Err("may_not_work"));
+}
+
+#[tokio::test]
+async fn riders_are_offered_only_what_someone_can_be_alerted_for() {
+    let db = connect().await;
+    let spot = somewhere();
+    let (area, ids) = drivers_at(&db, spot, 1).await;
+    let now = at("2026-12-21T09:00");
+    let offered = async |limits: &Limits| {
+        store::alertable_categories(&db, spot.0, spot.1, limits, now)
+            .await
+            .unwrap()
+    };
+    assert_eq!(offered(&live()).await, [VehicleCategory::Bike]);
+    assert_eq!(offered(&limits()).await, [], "nobody hears of a dry run");
+
+    seed_standby_driver(&db, &area, "Auto").await;
+    let sql = "UPDATE profile SET push_permission = FALSE WHERE id = $1";
+    exec(&db, sql, vec![ids[0].as_str().into()]).await;
+    assert_eq!(offered(&live()).await, [VehicleCategory::Auto]);
+
+    // The only one left is now cooling down.
+    let mut s = shortage(&db, spot, now).await;
+    s.categories = vec![VehicleCategory::Auto];
+    let check = store::check(&db, &s, &live(), now).await.unwrap();
+    assert_eq!(check.chosen.len(), 1);
+    assert_eq!(offered(&live()).await, []);
+}
+
+/// Dispatch offers a driver only what their app accepts, so Standby alerts for
+/// no more, and riders can book no more on the strength of it.
+#[tokio::test]
+async fn only_categories_the_app_accepts_are_alerted_for() {
+    let db = connect().await;
+    let spot = somewhere();
+    let area = seed_standby_area(&db, spot.0, spot.1).await;
+    let id = seed_standby_driver(&db, &area, "Swift").await;
+    exec(
+        &db,
+        "INSERT INTO vehicle_category_mappings \
+             (vehicle_id, category, driver_id, is_active) \
+         SELECT id, 'Standard', driver_id, TRUE FROM vehicle \
+         WHERE driver_id = $1",
+        vec![id.as_str().into()],
+    )
+    .await;
+    let now = at("2026-12-21T09:00");
+    let outcome = async |category: VehicleCategory| {
+        let mut s = shortage(&db, spot, now).await;
+        s.categories = vec![category];
+        let check = check(&db, &s, now).await;
+        (check.outcome, check.held_back.keys().next().copied())
+    };
+    let offered = async || {
+        store::alertable_categories(&db, spot.0, spot.1, &live(), now)
+            .await
+            .unwrap()
+    };
+    // Not reported: every assigned category, as before.
+    assert_eq!(
+        offered().await,
+        [VehicleCategory::Standard, VehicleCategory::Swift]
+    );
+
+    let swift = ["Swift".to_owned()];
+    standby::set_accepted_categories(&db, &id, Some(&swift)).await.unwrap();
+    assert_eq!(
+        outcome(VehicleCategory::Standard).await,
+        ("nobody_eligible", Some("other_vehicle"))
+    );
+    assert_eq!(offered().await, [VehicleCategory::Swift]);
+    assert_eq!(outcome(VehicleCategory::Swift).await, ("alerted", None));
+
+    standby::set_accepted_categories(&db, &id, None).await.unwrap();
+    assert_eq!(standby::accepted_categories(&db, &id).await.unwrap(), None);
 }
 
 #[tokio::test]

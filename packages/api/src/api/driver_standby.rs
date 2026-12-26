@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
-use axum::{Extension, Json, http::StatusCode};
-use chrono::Utc;
+use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json, extract::Path};
+use chrono::{DateTime, Utc};
 use redis_store::r_types::AppError;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
@@ -12,7 +13,9 @@ use tracing::{error, info};
 use crate::APIContext;
 use crate::queries::drivers::DriverQueries;
 use crate::queries::standby::{self as store, Choice, SaveOutcome};
+use crate::queries::standby_alerts as alerts;
 use crate::queries::work_eligibility::driver_work_block;
+use crate::standby::alerts::vehicle_name;
 use crate::standby::{
     Hours, MAX_AREAS, MAX_SLOTS, OffReason, Slot, Window, window_at,
 };
@@ -93,6 +96,7 @@ async fn view(
             selected,
         })
         .collect();
+    let accepted = store::accepted_categories(&ctx.db, driver_id).await?;
     let vehicle_categories = ctx
         .db
         .get_driver_categories(&DriverId(driver_id.to_owned()))
@@ -100,6 +104,11 @@ async fn view(
         .into_iter()
         .filter(|c| c.is_active)
         .map(|c| c.category)
+        .filter(|c| {
+            accepted
+                .as_ref()
+                .is_none_or(|a| a.iter().any(|name| *name == c.to_string()))
+        })
         .collect();
     let now = Utc::now();
     Ok(StandbyView {
@@ -169,9 +178,11 @@ impl SaveBody {
 pub async fn save(
     Extension(ctx): Extension<Arc<APIContext>>,
     Extension(driver_id): Extension<String>,
+    headers: HeaderMap,
     Json(body): Json<SaveBody>,
 ) -> Result<Json<StandbyView>, AppError> {
     ensure_enabled(&ctx)?;
+    record_accepted(&ctx, &driver_id, &headers).await;
     let version = body.version;
     let choice =
         body.choice().map_err(|e| AppError::ValidationError(e.into()))?;
@@ -223,6 +234,82 @@ pub async fn dismiss_intro(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Where the request behind an alert stands. The driver learns no more about
+/// it than this until dispatch offers it to them.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertState {
+    /// Still looking for a driver.
+    Open,
+    /// A driver accepted it.
+    Taken,
+    /// Cancelled, or the rider's wait ended.
+    Closed,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AlertView {
+    id: String,
+    state: AlertState,
+    expires_at: DateTime<Utc>,
+    area_name: String,
+    vehicle_name: String,
+    /// What the driver is now.
+    online: bool,
+    standby: bool,
+}
+
+async fn alert_view(
+    ctx: &APIContext,
+    driver_id: &str,
+    alert_id: String,
+    opened: bool,
+) -> Result<Json<AlertView>, AppError> {
+    ensure_enabled(ctx)?;
+    let alert = alerts::sent_alert(&ctx.db, &alert_id, driver_id, opened)
+        .await?
+        .ok_or_else(|| AppError::NotFound("No such alert".into()))?;
+    let searching =
+        ctx.dispatch_api_manager.rider_of(&alert.request_id).is_some();
+    let state = if alert.taken {
+        AlertState::Taken
+    } else if searching && Utc::now() < alert.expires_at {
+        AlertState::Open
+    } else {
+        AlertState::Closed
+    };
+    let category =
+        alert.vehicle_categories.split(',').next().and_then(|c| c.parse().ok());
+    Ok(Json(AlertView {
+        id: alert_id,
+        state,
+        expires_at: alert.expires_at,
+        area_name: alert.area_name,
+        vehicle_name: vehicle_name(category),
+        online: alert.online,
+        standby: alert.standby,
+    }))
+}
+
+/// `GET /driver/standby/alerts/{id}`: 404 unless it was sent to this driver.
+pub async fn alert(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(driver_id): Extension<String>,
+    Path(alert_id): Path<String>,
+) -> Result<Json<AlertView>, AppError> {
+    alert_view(&ctx, &driver_id, alert_id, false).await
+}
+
+/// `POST /driver/standby/alerts/{id}/open`: the same, and notes that the
+/// driver opened it. Repeats are harmless.
+pub async fn open_alert(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(driver_id): Extension<String>,
+    Path(alert_id): Path<String>,
+) -> Result<Json<AlertView>, AppError> {
+    alert_view(&ctx, &driver_id, alert_id, true).await
+}
+
 /// Going online ends Standby. Runs whether or not the feature is on, so that
 /// turning it back on can't revive a choice the driver has since moved past.
 /// Never fails going online: a driver with a session open gets no alerts.
@@ -238,6 +325,47 @@ pub async fn went_online(ctx: &APIContext, driver_id: &str) {
 /// Ending a shift: into Standby if the driver chose that and may, otherwise
 /// plainly offline. An error means they may still be sent alerts, so the
 /// caller must not report success.
+/// The categories the driver's app accepts, from its `vc` header: the
+/// comma-separated list it sends with location updates, which is all dispatch
+/// will offer them. Kept to their assigned ones; naming none of those forgets
+/// the list. Without the header (older builds) nothing changes.
+pub async fn record_accepted(
+    ctx: &APIContext,
+    driver_id: &str,
+    headers: &HeaderMap,
+) {
+    let Some(claimed) = headers.get("vc").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    let assigned =
+        crate::api::driver::categories::assigned_categories(ctx, driver_id)
+            .await;
+    let kept: Vec<String> = claimed
+        .split(',')
+        .filter_map(|part| part.trim().parse::<VehicleCategory>().ok())
+        .filter(|c| assigned.contains(c))
+        .map(|c| c.to_string())
+        .collect();
+    let kept = (!kept.is_empty()).then_some(kept.as_slice());
+    if let Err(err) =
+        store::set_accepted_categories(&ctx.db, driver_id, kept).await
+    {
+        error!(tag = "standby_categories_not_saved", driver_id, error = ?err);
+    }
+}
+
+/// `PUT /driver/standby/categories` with the `vc` header: the driver changed
+/// which categories they accept. Answers 204.
+pub async fn report_categories(
+    Extension(ctx): Extension<Arc<APIContext>>,
+    Extension(driver_id): Extension<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AppError> {
+    ensure_enabled(&ctx)?;
+    record_accepted(&ctx, &driver_id, &headers).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn went_offline(
     ctx: &APIContext,
     driver_id: &str,

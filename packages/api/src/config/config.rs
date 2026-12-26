@@ -306,13 +306,18 @@ pub struct Config {
     /// shift ends plainly offline. Saved choices are kept.
     #[serde(default)]
     pub driver_standby_enabled: bool,
-    /// What happens when a confirmed request finds no driver: `off`, or
-    /// `dry_run` to record which Standby drivers would be alerted. Nothing is
-    /// sent either way. Needs `driver_standby_enabled`, and
+    /// What happens when a confirmed request finds no driver: `off`,
+    /// `dry_run` to record which Standby drivers would be alerted, or `live`
+    /// to alert them. Admins can pause `live` without a restart. Needs `driver_standby_enabled`, and
     /// `dispatch_supply_wait_enabled`, without which no search outlives a
     /// shortage.
     #[serde(default)]
     pub driver_standby_alerts: AlertMode,
+    /// Lets a rider book a vehicle nobody online can drive, when drivers on
+    /// Standby around the pickup could be alerted for it. Only while alerts
+    /// are going out and `dispatch_supply_wait_enabled` keeps the request open.
+    #[serde(default)]
+    pub driver_standby_booking_enabled: bool,
     /// Drivers alerted at a time.
     #[serde(default = "default_driver_standby_alert_batch")]
     pub driver_standby_alert_batch: u16,

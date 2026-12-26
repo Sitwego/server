@@ -157,6 +157,7 @@ async fn put(
         driver_standby::save(
             Extension(ctx.clone()),
             Extension(driver.to_owned()),
+            HeaderMap::new(),
             Json(parsed(body)),
         )
         .await,
@@ -199,6 +200,7 @@ async fn end_shift(ctx: &Arc<APIContext>, driver: &str, query: &str) {
         Extension(ctx.clone()),
         Extension(driver.to_owned()),
         Query::try_from_uri(&uri).unwrap(),
+        HeaderMap::new(),
     )
     .await;
     assert!(result.is_ok());

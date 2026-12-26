@@ -23,6 +23,10 @@ pub struct AreaRow {
     pub lon: f64,
     pub radius_m: i32,
     pub active: bool,
+    /// Drawn from a shape (a ward or joined constituencies), which decides
+    /// what it covers. Its lat, lon and radius then only summarise the shape,
+    /// and saving the area leaves them as they are.
+    pub shaped: bool,
     /// Drivers who chose it and have Standby on.
     pub drivers_on: i64,
 }
@@ -108,6 +112,7 @@ pub struct PushState {
 pub async fn areas(db: &Database) -> Result<Vec<AreaRow>, AppError> {
     AreaRow::find_by_statement(stmt(
         "SELECT a.id, a.name, a.lat, a.lon, a.radius_m, a.active, \
+                a.shape IS NOT NULL AS shaped, \
                 COUNT(d.driver_id) AS drivers_on \
          FROM standby_areas a \
          LEFT JOIN driver_standby_areas c ON c.area_id = a.id \
@@ -134,8 +139,12 @@ pub async fn save_area(
              VALUES ($1, $2, $3, $4, $5, $6)"
         }
         Some(_) => {
-            "UPDATE standby_areas SET name = $2, lat = $3, lon = $4, \
-                 radius_m = $5, active = $6, updated_at = NOW() \
+            // A shaped area's circle only summarises its shape.
+            "UPDATE standby_areas SET name = $2, \
+                 lat = CASE WHEN shape IS NULL THEN $3 ELSE lat END, \
+                 lon = CASE WHEN shape IS NULL THEN $4 ELSE lon END, \
+                 radius_m = CASE WHEN shape IS NULL THEN $5 ELSE radius_m END, \
+                 active = $6, updated_at = NOW() \
              WHERE id = $1"
         }
     };
@@ -445,6 +454,48 @@ pub async fn turn_off_for_shift(
         (tx, off)
     })
     .await
+}
+
+/// Records the categories the driver's app accepts, out of their assigned ones.
+/// `None` forgets them, so every assigned category counts. A driver who has
+/// never opened Standby has no row and needs none.
+pub async fn set_accepted_categories(
+    db: &Database,
+    driver_id: &str,
+    categories: Option<&[String]>,
+) -> Result<(), AppError> {
+    db.conn()
+        .execute(stmt(
+            "UPDATE driver_standby SET accepted_categories = $2 \
+             WHERE driver_id = $1 \
+               AND accepted_categories IS DISTINCT FROM $2",
+            vec![driver_id.into(), categories.map(<[String]>::to_vec).into()],
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// What `set_accepted_categories` last recorded.
+pub async fn accepted_categories(
+    db: &Database,
+    driver_id: &str,
+) -> Result<Option<Vec<String>>, AppError> {
+    let row = db
+        .conn()
+        .query_one(stmt(
+            "SELECT accepted_categories FROM driver_standby \
+             WHERE driver_id = $1",
+            vec![driver_id.into()],
+        ))
+        .await
+        .map_err(db_err)?;
+    match row {
+        Some(row) => row
+            .try_get::<Option<Vec<String>>>("", "accepted_categories")
+            .map_err(db_err),
+        None => Ok(None),
+    }
 }
 
 /// The driver ended a shift by choosing Standby. `false` when they have no
