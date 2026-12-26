@@ -81,7 +81,19 @@ impl Database {
                     },
                     Err(error) => {
                         tx.rollback().await.map_err(utils::Error::from)?;
-                        return Err(error);
+                        // Postgres usually aborts the loser of a conflict on a
+                        // statement inside the body, not at commit. The whole
+                        // transaction rolled back, so running it again is safe.
+                        let retry = match &error {
+                            utils::Error::Database(db_err) => {
+                                self.retry_on_serialization_error(db_err, i)
+                                    .await
+                            }
+                            _ => false,
+                        };
+                        if !retry {
+                            return Err(error);
+                        }
                     }
                 }
                 i += 1;
@@ -91,25 +103,30 @@ impl Database {
         self.run(body).await
     }
 
+    /// Waits before the next attempt and says whether to make one: only for a
+    /// conflict Postgres expects the caller to retry, and only a few times, so
+    /// a request under contention gives up in about a second, not hang.
     async fn retry_on_serialization_error(
         &self,
         err: &DbErr,
         attempt: usize,
     ) -> bool {
-        const SLEEPS: [f32; 10] =
-            [10., 20., 40., 80., 160., 320., 640., 1280., 2560., 5120.];
-        if is_serialization_err(err) && attempt < SLEEPS.len() {
-            let delay = SLEEPS[attempt];
-            let randomized_delay =
-                delay * self.rng.lock().await.random_range(0.5..=2.0);
-            warn!(
-                "retrying transaction after serialization error. delay: {} ms.",
-                randomized_delay
-            );
-            self.executor.sleep(Duration::from_millis(attempt as u64)).await;
+        const SLEEPS: [f32; 6] = [10., 20., 40., 80., 160., 320.];
+        if !is_serialization_err(err) || attempt >= SLEEPS.len() {
+            return false;
         }
-
-        false
+        let delay = SLEEPS[attempt];
+        let randomized_delay =
+            delay * self.rng.lock().await.random_range(0.5..=2.0);
+        warn!(
+            attempt = attempt + 1,
+            "retrying transaction after serialization error. delay: {} ms.",
+            randomized_delay
+        );
+        self.executor
+            .sleep(Duration::from_secs_f32(randomized_delay / 1000.))
+            .await;
+        true
     }
 
     pub async fn with_transaction<F, Fut, T>(
@@ -155,25 +172,19 @@ impl Deref for TransactionHandle {
     }
 }
 
+/// Whether Postgres aborted the transaction so it can be retried as a whole:
+/// SQLSTATE `40001` (could not serialize access) or `40P01` (deadlock).
+///
+/// Matched on the SQLSTATE: the message reads "could not serialize access",
+/// which never contained the word "serialization", and a failed statement
+/// arrives as `DbErr::Query` while a failed commit can arrive as `Exec`.
 fn is_serialization_err(err: &DbErr) -> bool {
-    match err {
-        // DbErr::ConnectionAcquire(conn_acquire_err) => todo!(),
-        // DbErr::TryIntoErr { from, into, source } => todo!(),
-        // DbErr::Conn(runtime_err) => todo!(),
-        DbErr::Exec(RuntimeErr::SqlxError(e)) => {
-            e.to_string().contains("serialization")
-        }
-        // DbErr::ConvertFromU64(_) => todo!(),
-        // DbErr::UnpackInsertId => todo!(),
-        // DbErr::UpdateGetPrimaryKey => todo!(),
-        // DbErr::RecordNotFound(_) => todo!(),
-        // DbErr::AttrNotSet(_) => todo!(),
-        // DbErr::Custom(_) => todo!(),
-        // DbErr::Type(_) => todo!(),
-        // DbErr::Json(_) => todo!(),
-        // DbErr::Migration(_) => todo!(),
-        // DbErr::RecordNotInserted => todo!(),
-        // DbErr::RecordNotUpdated => todo!(),
-        _ => false,
-    }
+    let (DbErr::Query(RuntimeErr::SqlxError(e))
+    | DbErr::Exec(RuntimeErr::SqlxError(e))
+    | DbErr::Conn(RuntimeErr::SqlxError(e))) = err
+    else {
+        return false;
+    };
+    let code = e.as_database_error().and_then(|e| e.code());
+    matches!(code.as_deref(), Some("40001" | "40P01"))
 }

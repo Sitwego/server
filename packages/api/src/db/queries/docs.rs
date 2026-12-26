@@ -174,14 +174,9 @@ fn is_active_document_conflict(err: &impl std::fmt::Display) -> bool {
 
 /// Whether the transaction was aborted by SERIALIZABLE conflict detection.
 ///
-/// `db_store` looks like it retries these centrally, but it does not:
-/// `retry_on_serialization_error` returns `false` unconditionally, its sleep
-/// ignores the backoff table it just computed, and `is_serialization_err` only
-/// matches `DbErr::Exec` while an aborted write arrives as `DbErr::Query`. That
-/// is a pre-existing bug in shared infrastructure — repairing it would change
-/// retry behaviour for every transaction in the application, including the
-/// payment and dispatch paths, so it is deliberately left alone here and
-/// handled locally instead.
+/// `Database::transaction` now retries these itself, a few times. The local
+/// retry that uses this predates that fix and only matters once those central
+/// attempts are used up.
 pub(crate) fn is_serialization_abort(err: &impl std::fmt::Display) -> bool {
     let msg = err.to_string();
     msg.contains("could not serialize access")

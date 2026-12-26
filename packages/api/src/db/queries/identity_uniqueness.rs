@@ -16,10 +16,10 @@
 //!   * `review_document` runs at SERIALIZABLE. A SELECT over the canonical
 //!     column takes a predicate lock on an index that, on a table this size,
 //!     lives in a single page — so every concurrent approval of an *unrelated*
-//!     driver became a `40001 could not serialize access`. Since
-//!     `Database::retry_on_serialization_error` never actually retries, that
-//!     surfaced to the admin as a 500. The pre-check bought a nicer error
-//!     message and cost correctness under concurrency.
+//!     driver became a `40001 could not serialize access`, which (before
+//!     `Database::transaction` retried those) surfaced to the admin as a 500.
+//!     The pre-check bought a nicer error message and cost correctness under
+//!     concurrency.
 //!
 //! The canonical form is computed by Postgres, as a generated column on
 //! `driver_identity_documents` (migration

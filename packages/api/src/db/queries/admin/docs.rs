@@ -251,11 +251,7 @@ const REVIEW_RETRIES: u32 = 4;
 /// Whether Postgres aborted this transaction because it could not order it
 /// against a concurrent one (SQLSTATE `40001`).
 ///
-/// Matched on the SQLSTATE, not on the message. `db_store::is_serialization_err`
-/// greps for the substring "serialization" and inspects only `DbErr::Exec`,
-/// which misses this entirely: the message Postgres actually sends reads "could
-/// not serialize access due to read/write dependencies among transactions", and
-/// it arrives as `DbErr::Query`.
+/// Matched on the SQLSTATE, not on the message, as `db_store` now does too.
 fn is_serialization_failure(err: &utils::Error) -> bool {
     let utils::Error::Database(db_err) = err else {
         return false;
@@ -631,10 +627,9 @@ impl AdminDocuments for Database {
 
         // SERIALIZABLE puts the retry obligation on the caller: Postgres aborts
         // one of two transactions whose reads and writes it cannot order, and
-        // the loser is expected to try again. `Database::transaction` looks like
-        // it does this but does not -- `retry_on_serialization_error` always
-        // returns false, and it only inspects commit-time errors anyway, never
-        // one raised by a statement inside the closure.
+        // the loser is expected to try again. `Database::transaction` now does
+        // this a few times itself; this loop predates that fix and covers a
+        // conflict that outlasts those attempts.
         //
         // This matters here specifically because approving an identity document
         // now writes `driver` as well, and the read side of that write takes
