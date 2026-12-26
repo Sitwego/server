@@ -5,6 +5,7 @@ pub mod device_identity;
 pub mod doc_status;
 pub mod docs;
 pub mod driver_earnings;
+pub mod driver_notifications;
 pub mod driver_stats;
 pub mod drivers;
 pub mod email_templates;

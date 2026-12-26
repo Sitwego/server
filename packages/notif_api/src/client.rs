@@ -44,6 +44,14 @@ impl GorushResponse {
     }
 }
 
+impl GorushResponse {
+    /// Gorush tried to deliver and at least one notification failed. Like
+    /// [`Self::token_is_gone`], only ever true in sync mode.
+    pub fn has_failures(&self) -> bool {
+        self.logs.iter().flatten().any(|e| e["type"] == "failed-push")
+    }
+}
+
 /// Thin async client that forwards notifications to a Gorush instance.
 #[derive(Debug, Clone)]
 pub struct GorushClient {

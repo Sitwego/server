@@ -15,6 +15,18 @@ pub enum EmailError {
     Send(String),
 }
 
+impl EmailError {
+    /// The provider refused this message itself, so sending it again cannot
+    /// help. A bad key, a quota or an outage is not that.
+    pub fn is_permanent(&self) -> bool {
+        matches!(
+            self,
+            Self::Resend(resend_rs::Error::Resend(e))
+                if matches!(e.status_code, 400 | 413 | 422 | 451)
+        )
+    }
+}
+
 // ── trait ─────────────────────────────────────────────────────────────────────
 
 pub trait EmailSender {
@@ -75,7 +87,12 @@ impl EmailSender for ResendClient {
             "sending email via Resend"
         );
 
-        let response = self.inner.emails.send(req).await?;
+        let response = match &msg.idempotency_key {
+            Some(key) => {
+                self.inner.emails.send(req.with_idempotency_key(key)).await?
+            }
+            None => self.inner.emails.send(req).await?,
+        };
 
         Ok(EmailReceipt {
             id: response.id.to_string(),

@@ -112,7 +112,7 @@ pub struct DriverDocumentVersion {
 /// A readable name for an identity subtype. The column is free text written by
 /// the upload route, so anything unrecognised is title-cased rather than
 /// dropped — an unknown subtype still has to appear in the driver's list.
-fn identity_label(subtype: &str) -> String {
+pub(crate) fn identity_label(subtype: &str) -> String {
     match subtype.to_ascii_uppercase().as_str() {
         "NATIONAL_ID" | "NATIONALID" => "National ID".to_owned(),
         "PASSPORT" => "Passport".to_owned(),

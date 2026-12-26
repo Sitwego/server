@@ -39,6 +39,7 @@ use utils::hashing_algo::extract_contact_info;
 
 use crate::APIContext;
 use crate::dispatch::presence::{self, Availability, count_online_drivers};
+use crate::jobs::driver_notifications;
 use crate::queries::admin::docs::{AdminDocuments, DocKind};
 use crate::queries::admin::drivers::{AdminDrivers, LiveDriverDetail};
 use crate::queries::bussines::SubscriptionsPlans;
@@ -713,6 +714,9 @@ async fn review_driver_photo(
             reason_note,
         )
         .await?;
+    if !body.approve {
+        driver_notifications::spawn_delivery(&ctx);
+    }
     Ok(StatusCode::OK)
 }
 
@@ -847,6 +851,9 @@ async fn review_document(
             reason_note,
         )
         .await?;
+    if !body.approve {
+        driver_notifications::spawn_delivery(&ctx);
+    }
     Ok(StatusCode::OK)
 }
 
@@ -1052,6 +1059,8 @@ async fn activate_driver(
     // re-activation never double-rewards) and never fails the activation —
     // reward problems are logged and recoverable, a blocked go-live is not.
     if body.activate {
+        driver_notifications::spawn_delivery(&ctx);
+
         // Tell the driver their account is live. Off the request path and
         // best-effort — a mail hiccup must never fail the activation.
         spawn_activation_email(ctx.clone(), driver_id.clone());
@@ -1148,29 +1157,16 @@ fn spawn_activation_email(ctx: Arc<APIContext>, driver_id: String) {
             }
         };
 
-        // Decrypt contact only when the envelope material is present (same rule
-        // as `driver_profile`); accounts predating key storage simply skip.
-        let email = match (
-            detail.contact_data,
-            detail.nonce,
-            detail.encrypted_key,
-        ) {
-            (Some(cd), Some(nonce), Some(key)) if !key.is_empty() => {
-                match extract_contact_info(&cd, &nonce, &key).await {
-                    Ok((email, _phone)) => email,
-                    Err(e) => {
-                        tracing::warn!(
-                            "activation email: failed to decrypt contact for {driver_id}: {e:?}"
-                        );
-                        return;
-                    }
-                }
+        let email = match detail.contact_email().await {
+            Ok(Some(email)) => email,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(
+                    "activation email: failed to decrypt contact for {driver_id}: {e:?}"
+                );
+                return;
             }
-            _ => return,
         };
-        if email.trim().is_empty() {
-            return;
-        }
 
         let context = serde_json::json!({ "first_name": detail.first_name });
         match ctx

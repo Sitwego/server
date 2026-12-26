@@ -8,6 +8,7 @@ pub struct EmailBuilder {
     html: Option<String>,
     text: Option<String>,
     reply_to: Option<String>,
+    idempotency_key: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +73,11 @@ impl EmailBuilder {
         self
     }
 
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
     pub fn build(self) -> Result<EmailMessage, BuildError> {
         if self.to.is_empty() {
             return Err(BuildError::NoRecipients);
@@ -86,6 +92,7 @@ impl EmailBuilder {
             html: self.html,
             text: self.text,
             reply_to: self.reply_to,
+            idempotency_key: self.idempotency_key,
         })
     }
 }

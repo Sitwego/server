@@ -1,6 +1,6 @@
 use crate::{
-    EmailBuilder, EmailSender, OtpEmail, ResendClient, StoredTemplate,
-    TemplateRenderer,
+    DocumentRejectedEmail, EmailBuilder, EmailSender, OtpEmail, ResendClient,
+    StoredTemplate, TemplateRenderer,
 };
 
 fn client() -> Option<ResendClient> {
@@ -169,4 +169,20 @@ fn otp_system_email_renders() {
     assert_eq!(out.subject, OtpEmail::SUBJECT);
     assert!(out.html.contains("482913"));
     assert!(out.html.contains("10 minutes"));
+}
+
+#[test]
+fn document_rejected_email_renders_and_escapes() {
+    let out = DocumentRejectedEmail {
+        first_name: "<b>Asha</b>".into(),
+        document_name: "driving licence".into(),
+        reason: "Blurry <script>alert(1)</script>".into(),
+    }
+    .render_email()
+    .unwrap();
+    assert_eq!(out.subject, "Action required – Update your driving licence");
+    assert!(out.html.contains("We reviewed your driving licence."));
+    assert!(out.html.contains("Blurry &lt;script&gt;"));
+    assert!(!out.html.contains("<script>"));
+    assert!(!out.html.contains("<b>Asha"));
 }

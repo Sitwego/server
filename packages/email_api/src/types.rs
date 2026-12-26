@@ -14,6 +14,9 @@ pub struct EmailMessage {
     pub text: Option<String>,
     /// Optional reply-to address.
     pub reply_to: Option<String>,
+    /// Lets the provider drop a repeat of a send it already accepted.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// An admin-authored template as stored in Postgres, in the DB-agnostic shape the

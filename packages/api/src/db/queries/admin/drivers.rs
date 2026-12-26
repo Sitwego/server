@@ -16,6 +16,7 @@ use sea_orm::{
 use serde::Serialize;
 use utils::Result;
 use utils::collections::FxHashMap;
+use utils::hashing_algo::{CryptoError, extract_contact_info};
 
 use crate::schemas::docs::{DocumentReviewStatus, VehicleClass};
 use crate::schemas::ride_request::{self, RideRequestStatus};
@@ -51,6 +52,23 @@ pub struct DriverDetailRow {
     pub contact_data: Option<Vec<u8>>,
     pub nonce: Option<Vec<u8>>,
     pub encrypted_key: Option<Vec<u8>>,
+}
+
+impl DriverDetailRow {
+    /// The driver's decrypted email address. `None` when there is none, or when
+    /// the account predates key storage and it cannot be recovered.
+    pub async fn contact_email(&self) -> Result<Option<String>, CryptoError> {
+        let (Some(data), Some(nonce), Some(key)) =
+            (&self.contact_data, &self.nonce, &self.encrypted_key)
+        else {
+            return Ok(None);
+        };
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let (email, _phone) = extract_contact_info(data, nonce, key).await?;
+        Ok(Some(email).filter(|e| !e.trim().is_empty()))
+    }
 }
 
 /// Envelope-encryption material for a driver's profile photo. The S3 key is

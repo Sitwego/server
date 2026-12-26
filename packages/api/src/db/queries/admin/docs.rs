@@ -20,7 +20,13 @@ use utils::Result;
 use crate::queries::doc_status::{
     self, DerivedDocStatus, DocVersion, Replacement,
 };
+use crate::queries::driver_notifications::{
+    RejectedDocument, enqueue_activation, enqueue_rejection,
+};
 use crate::queries::identity_uniqueness::{self, IdentityCollision};
+use crate::queries::resubmission::{
+    KIND_DOCUMENT, KIND_IDENTITY, KIND_PHOTO, PROFILE_PHOTO,
+};
 use crate::schemas::docs::{
     self, DocRequirement, DocumentRejectReason, DocumentReviewStatus,
     DriverDocumentType, VehicleClass,
@@ -262,6 +268,82 @@ fn is_serialization_failure(err: &utils::Error) -> bool {
     e.as_database_error().and_then(|e| e.code()).as_deref() == Some("40001")
 }
 
+/// Replays a transaction Postgres aborted for serialization, as
+/// `review_document` does: two admins acting on one driver at once collide on
+/// the driver row, and the loser has to look again rather than fail.
+async fn retry_serialization<T, F, Fut>(run: F) -> Result<T>
+where
+    F: Fn() -> Fut + Send,
+    Fut: Future<Output = Result<T>> + Send,
+{
+    let mut attempt = 0u32;
+    loop {
+        match run().await {
+            Err(err)
+                if attempt < REVIEW_RETRIES
+                    && is_serialization_failure(&err) =>
+            {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    10u64 << attempt,
+                ))
+                .await;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Enqueues the notice for a document this transaction has just rejected.
+async fn enqueue_document_rejection(
+    conn: &impl sea_orm::ConnectionTrait,
+    kind: DocKind,
+    doc_id: i64,
+    review: &ReviewFields,
+) -> Result<()> {
+    let owner = match kind {
+        DocKind::Document => docs::Entity::find_by_id(doc_id)
+            .select_only()
+            .column(docs::Column::DriverId)
+            .column(docs::Column::DocumentType)
+            .into_tuple::<(String, DriverDocumentType)>()
+            .one(conn)
+            .await?
+            .map(|(driver_id, ty)| (driver_id, KIND_DOCUMENT, ty.to_string())),
+        DocKind::Identity => {
+            use driver_identity_documents as idd;
+            idd::Entity::find_by_id(doc_id)
+                .select_only()
+                .column(idd::Column::DriverId)
+                .column(idd::Column::DocumentSubtype)
+                .into_tuple::<(String, String)>()
+                .one(conn)
+                .await?
+                .map(|(driver_id, ty)| (driver_id, KIND_IDENTITY, ty))
+        }
+    };
+    let Some((driver_id, document_kind, document_type)) = owner else {
+        return Ok(());
+    };
+    // A row is one submitted version and is decided once, so its id names this
+    // rejection.
+    let event_key = format!("rejected:{document_kind}:{doc_id}");
+    enqueue_rejection(
+        conn,
+        &driver_id,
+        &event_key,
+        &RejectedDocument {
+            document_kind: document_kind.to_owned(),
+            document_id: Some(doc_id),
+            document_type,
+            reason_code: review.reason_code,
+            reason_note: review.reason_note.clone(),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// Maps a failed `review_document` transaction to what the admin should see.
 ///
 /// A duplicate identity number is not a server fault and must not surface as a
@@ -355,6 +437,8 @@ pub trait AdminDocuments {
 
     /// Flip `driver.activated`. Called when the admin confirms a driver is
     /// cleared to go live (hybrid: docs reviewed first, then explicit confirm).
+    /// Enqueues the driver's notice only when the account was not already
+    /// active.
     fn activate_driver(
         &self,
         driver_id: &str,
@@ -670,6 +754,15 @@ impl AdminDocuments for Database {
                             .await?;
                         }
 
+                        if rows == 1
+                            && review.status == DocumentReviewStatus::Rejected
+                        {
+                            enqueue_document_rejection(
+                                &*tx, kind, doc_id, &review,
+                            )
+                            .await?;
+                        }
+
                         Ok(rows)
                     })
                 })
@@ -713,13 +806,16 @@ impl AdminDocuments for Database {
         let review = ReviewFields::new(status, reason_code, reason_note)?;
         let reviewed_by = reviewed_by.to_owned();
 
-        let applied = self
-            .transaction(move |tx| {
+        let applied = retry_serialization(|| {
+            let review = review.clone();
+            let reviewed_by = reviewed_by.clone();
+            self.transaction(move |tx| {
                 // `Fn` closure (re-run on retry) — clone owned captures per
                 // call.
                 let review = review.clone();
                 let reviewed_by = reviewed_by.clone();
                 Box::pin(async move {
+                    let now = chrono::Utc::now();
                     // Conditional on still being pending, for the same reason
                     // as review_document: one winner between two admins.
                     // Typed ActiveModel, not col_expr — see the note there.
@@ -732,7 +828,7 @@ impl AdminDocuments for Database {
                                 reviewed_by.clone(),
                             )),
                             photo_reviewed_at: ActiveValue::Set(Some(
-                                chrono::Utc::now().into(),
+                                now.into(),
                             )),
                             photo_reason_code: ActiveValue::Set(
                                 review.reason_code,
@@ -756,11 +852,35 @@ impl AdminDocuments for Database {
                         .exec(&*tx)
                         .await?
                         .rows_affected;
+                    if rows == 1
+                        && review.status == DocumentReviewStatus::Rejected
+                    {
+                        // The photo has no version row; when it was reviewed
+                        // is what tells one rejection from the next.
+                        let event_key = format!(
+                            "rejected:{KIND_PHOTO}:{driver_id}:{}",
+                            now.timestamp_micros()
+                        );
+                        enqueue_rejection(
+                            &*tx,
+                            driver_id,
+                            &event_key,
+                            &RejectedDocument {
+                                document_kind: KIND_PHOTO.to_owned(),
+                                document_id: None,
+                                document_type: PROFILE_PHOTO.to_owned(),
+                                reason_code: review.reason_code,
+                                reason_note: review.reason_note.clone(),
+                            },
+                        )
+                        .await?;
+                    }
                     Ok(rows)
                 })
             })
-            .await
-            .map_err(|e| AppError::DatabaseError(e.to_string()))?;
+        })
+        .await
+        .map_err(|e| AppError::DatabaseError(e.to_string()))?;
 
         if applied == 0 {
             return Err(AppError::Conflict(
@@ -775,18 +895,24 @@ impl AdminDocuments for Database {
         driver_id: &str,
         activate: bool,
     ) -> Result<()> {
-        self.transaction(move |tx| {
-            Box::pin(async move {
-                if let Some(d) =
-                    driver::Entity::find_by_id(driver_id).one(&*tx).await?
-                {
-                    let mut m = d.into_active_model();
-                    m.activated = ActiveValue::Set(Some(activate));
-                    m.updated_at =
-                        ActiveValue::Set(time::OffsetDateTime::now_utc());
-                    m.update(&*tx).await?;
-                }
-                Ok(())
+        retry_serialization(|| {
+            self.transaction(move |tx| {
+                Box::pin(async move {
+                    if let Some(d) =
+                        driver::Entity::find_by_id(driver_id).one(&*tx).await?
+                    {
+                        let goes_live = activate && d.activated != Some(true);
+                        let mut m = d.into_active_model();
+                        m.activated = ActiveValue::Set(Some(activate));
+                        m.updated_at =
+                            ActiveValue::Set(time::OffsetDateTime::now_utc());
+                        m.update(&*tx).await?;
+                        if goes_live {
+                            enqueue_activation(&*tx, driver_id).await?;
+                        }
+                    }
+                    Ok(())
+                })
             })
         })
         .await

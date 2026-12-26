@@ -58,6 +58,10 @@ impl EmailService {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Render a template against `ctx` **without sending** — the admin
     /// preview/validate path. Deliberately not gated on `enabled`, so an admin
     /// can preview and catch bad merge tags even where delivery is unconfigured.
@@ -128,12 +132,15 @@ impl EmailService {
     }
 
     /// Send a pre-rendered ([`RenderedEmail`]) email — the system/askama path.
+    /// A caller that retries passes an `idempotency_key`, so a send that got
+    /// through but was not heard back from is not delivered twice.
     pub async fn send_rendered(
         &self,
         rendered: RenderedEmail,
         to: Vec<String>,
         from: Option<String>,
         reply_to: Option<String>,
+        idempotency_key: Option<String>,
     ) -> Result<EmailReceipt, EmailSendError> {
         if !self.enabled {
             return Err(EmailSendError::Disabled);
@@ -144,6 +151,9 @@ impl EmailService {
             EmailBuilder::new().from(from).to_many(to).rendered(rendered);
         if let Some(reply_to) = reply_to {
             builder = builder.reply_to(reply_to);
+        }
+        if let Some(key) = idempotency_key {
+            builder = builder.idempotency_key(key);
         }
 
         let msg = builder.build()?;

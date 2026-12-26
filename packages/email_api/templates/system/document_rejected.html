@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Update your {{ document_name }}</title>
+  </head>
+  <body style="margin:0;padding:0;background:#f4f4f7;font-family:Arial,Helvetica,sans-serif;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4f4f7;padding:32px 0;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="480" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;padding:40px;">
+            <tr>
+              <td style="font-size:20px;font-weight:bold;color:#111827;padding-bottom:16px;">
+                Sit We Go
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;color:#374151;line-height:1.5;padding-bottom:16px;">
+                Hi{% if !first_name.is_empty() %} {{ first_name }}{% endif %},
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;color:#374151;line-height:1.5;padding-bottom:16px;">
+                We reviewed your {{ document_name }}. Unfortunately, we could
+                not approve it for the following reason.
+              </td>
+            </tr>
+            <tr>
+              <td style="padding-bottom:16px;">
+                <div style="font-size:15px;color:#111827;line-height:1.6;background:#f3f4f6;border-radius:8px;padding:16px;">
+                  <strong>Document:</strong> {{ document_name }}<br />
+                  <strong>Reason:</strong> {{ reason }}
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;color:#374151;line-height:1.5;padding-bottom:16px;">
+                Please open the SitWeGo Driver app, navigate to your documents
+                and upload a corrected version for review.
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;color:#374151;line-height:1.5;padding-bottom:24px;">
+                If you need assistance, please contact our support team. You can
+                reach them with the Help button on the My Documents screen in
+                the app.
+              </td>
+            </tr>
+            <tr>
+              <td style="font-size:15px;color:#374151;line-height:1.5;">
+                Kind regards,<br />SitWeGo Team
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

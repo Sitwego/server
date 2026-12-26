@@ -9,5 +9,5 @@ pub mod types;
 pub use builder::{BuildError, EmailBuilder};
 pub use client::{EmailError, EmailReceipt, EmailSender, ResendClient};
 pub use render::{RenderError, TemplateRenderer};
-pub use system::OtpEmail;
+pub use system::{DocumentRejectedEmail, OtpEmail};
 pub use types::{EmailMessage, RenderedEmail, StoredTemplate};

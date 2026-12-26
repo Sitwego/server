@@ -31,3 +31,26 @@ impl OtpEmail {
         })
     }
 }
+
+/// Tells a driver which document was rejected, why, and what to do next.
+#[derive(Debug, Template)]
+#[template(path = "system/document_rejected.html")]
+pub struct DocumentRejectedEmail {
+    pub first_name: String,
+    /// As it reads mid-sentence, e.g. "driving licence".
+    pub document_name: String,
+    pub reason: String,
+}
+
+impl DocumentRejectedEmail {
+    /// Render to a [`RenderedEmail`] ready for [`crate::EmailBuilder`].
+    pub fn render_email(&self) -> Result<RenderedEmail, askama::Error> {
+        Ok(RenderedEmail {
+            subject: format!(
+                "Action required – Update your {}",
+                self.document_name
+            ),
+            html: self.render()?,
+        })
+    }
+}

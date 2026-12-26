@@ -323,6 +323,10 @@ pub(crate) async fn update_subscriptions(
     // "available" time, and stay in the dispatch pool, indefinitely.
     api::jobs::online_session_reaper::schedule(&scheduler, ctx.clone()).await?;
 
+    // Delivers activation and document rejection notices, and retries the ones
+    // that failed. Always on.
+    api::jobs::driver_notifications::schedule(&scheduler, ctx.clone()).await?;
+
     // Deletes ride chats past retention and closes conversations a missed
     // ride transition left open. Always on: retention is a legal duty.
     api::jobs::chat_retention::schedule(&scheduler, ctx.clone()).await?;

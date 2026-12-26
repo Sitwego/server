@@ -1,3 +1,4 @@
+pub mod driver_account;
 pub mod ride_cancel;
 
 use std::sync::Arc;

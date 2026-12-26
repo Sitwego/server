@@ -1,4 +1,5 @@
 pub mod chat_retention;
+pub mod driver_notifications;
 pub mod online_session_reaper;
 pub mod payout_reconciler;
 pub mod promotion_reaper;
