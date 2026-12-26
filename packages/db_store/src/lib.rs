@@ -84,12 +84,12 @@ impl Database {
                         // Postgres usually aborts the loser of a conflict on a
                         // statement inside the body, not at commit. The whole
                         // transaction rolled back, so running it again is safe.
-                        let retry = match &error {
-                            utils::Error::Database(db_err) => {
+                        let retry = match database_cause(&error) {
+                            Some(db_err) => {
                                 self.retry_on_serialization_error(db_err, i)
                                     .await
                             }
-                            _ => false,
+                            None => false,
                         };
                         if !retry {
                             return Err(error);
@@ -169,6 +169,18 @@ impl Deref for TransactionHandle {
         self.0.as_ref().as_ref().expect(
             "TransactionHandle is in an invalid state: inner value is None",
         )
+    }
+}
+
+/// The database error behind `err`, also when the body wrapped it, e.g. with
+/// anyhow's `.context("...")`, which turns it into `Error::Internal`.
+fn database_cause(err: &utils::Error) -> Option<&DbErr> {
+    match err {
+        utils::Error::Database(db_err) => Some(db_err),
+        utils::Error::Internal(err) => {
+            err.chain().find_map(|cause| cause.downcast_ref::<DbErr>())
+        }
+        utils::Error::Http(..) => None,
     }
 }
 
